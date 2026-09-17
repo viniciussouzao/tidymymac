@@ -3,6 +3,7 @@ package cleaner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,76 @@ func newTestUninstaller(home string, target AppTarget) *AppUninstaller {
 		homeDir:         home,
 		bundleIDReader:  readAppBundleID,
 		pathSizeFetcher: func(context.Context, string) (int64, error) { return 4096, nil },
+		installedAppsFinder: func(context.Context) ([]AppTarget, error) {
+			return []AppTarget{target}, nil
+		},
+	}
+}
+
+func TestAppUninstallerScanExcludesLeftoversWhenAnotherCopyExists(t *testing.T) {
+	home := t.TempDir()
+	library := filepath.Join(home, "Library")
+	leftover := createDir(t, library, "Application Support", "com.acme.editor")
+	bundle := createDir(t, t.TempDir(), "Acme Editor.app")
+	target := AppTarget{BundlePath: bundle, BundleID: "com.acme.editor", Name: "Acme Editor"}
+	c := newTestUninstaller(home, target)
+	c.installedAppsFinder = func(context.Context) ([]AppTarget, error) {
+		return []AppTarget{
+			target,
+			{BundlePath: "/Applications/Acme Editor copy.app", BundleID: target.BundleID, Name: target.Name},
+		}, nil
+	}
+
+	result, err := c.Scan(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("Scan() error: %v", err)
+	}
+	for _, entry := range result.Entries {
+		if entry.Path == leftover {
+			t.Fatalf("shared leftover %q was offered while another copy remains", leftover)
+		}
+	}
+	if len(result.Errors) != 1 || !strings.Contains(result.Errors[0].Error(), "another installation") {
+		t.Fatalf("Errors = %v, want an explanation that leftovers were excluded", result.Errors)
+	}
+}
+
+func TestUninstallRechecksOtherCopiesBeforeDeletingLeftovers(t *testing.T) {
+	for _, discoveryFails := range []bool{false, true} {
+		t.Run(fmt.Sprint(discoveryFails), func(t *testing.T) {
+			home := t.TempDir()
+			leftover := createDir(t, filepath.Join(home, "Library"), "Application Support", "com.acme.editor")
+			bundle := createDir(t, t.TempDir(), "Editor.app")
+			target := AppTarget{BundlePath: bundle, BundleID: "com.acme.editor", Name: "Editor"}
+			c := newTestUninstaller(home, target)
+			c.SetProcessChecker(&fakeProcessChecker{running: false})
+			scan, err := c.Scan(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(scan.Entries) != 2 {
+				t.Fatalf("expected bundle and leftover: %v", scan.Entries)
+			}
+			c.installedAppsFinder = func(context.Context) ([]AppTarget, error) {
+				if discoveryFails {
+					return nil, errors.New("discovery failed")
+				}
+				return []AppTarget{target, {BundlePath: "/Applications/Copy.app", BundleID: target.BundleID}}, nil
+			}
+			result, err := c.Clean(t.Context(), scan.Entries, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(leftover); err != nil {
+				t.Fatalf("leftover was not preserved: %v", err)
+			}
+			if _, err := os.Stat(bundle); !os.IsNotExist(err) {
+				t.Fatalf("bundle not removed: %v", err)
+			}
+			if len(result.Errors) != 1 || result.FilesDeleted != 1 {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+		})
 	}
 }
 

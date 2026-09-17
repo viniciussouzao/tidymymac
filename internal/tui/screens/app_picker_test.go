@@ -112,6 +112,21 @@ func TestAppPicker_ViewNonEmptyListDoesNotPanic(t *testing.T) {
 	}
 }
 
+func TestAppPicker_ViewSanitizesUntrustedValues(t *testing.T) {
+	m := NewAppPicker([]cleaner.AppTarget{{
+		Name:     "Foo\nforged row",
+		BundleID: "com.acme.foo\x1b[2J",
+	}})
+	m.SetSize(80, 24)
+	view := m.View()
+	if strings.Contains(view, "Foo\nforged") || strings.Contains(view, "\x1b") {
+		t.Fatalf("terminal control sequence was rendered verbatim: %q", view)
+	}
+	if !strings.Contains(view, `Foo\nforged row`) || !strings.Contains(view, `\e[2J`) {
+		t.Fatalf("view did not render visible escapes: %q", view)
+	}
+}
+
 // manyApps returns n fake, distinctly named apps -- enough to exceed any
 // reasonable terminal height so scroll-windowing behavior can be exercised.
 func manyApps(n int) []cleaner.AppTarget {

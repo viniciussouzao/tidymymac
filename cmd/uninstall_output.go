@@ -102,7 +102,7 @@ func uninstallTargetLabel(target cleaner.AppTarget) string {
 	if target.Name == "" {
 		return "the application"
 	}
-	return target.Name
+	return utils.SanitizeForTerminal(target.Name)
 }
 
 // warnIfTargetRunning calls TargetIsRunning up front -- before the scan
@@ -145,7 +145,7 @@ func uninstallScanAndFilter(ctx context.Context, registry *cleaner.Registry, exp
 		return commands.ScanResult{}, err
 	}
 
-	filtered := commands.ScanResult{ScannedAt: scanResult.ScannedAt}
+	filtered := commands.ScanResult{ScannedAt: scanResult.ScannedAt, HasErrors: scanResult.HasErrors}
 	for _, cat := range scanResult.Categories {
 		item := cat
 		if item.Err != nil {
@@ -197,6 +197,13 @@ func runUninstallNonInteractive(ctx context.Context, registry *cleaner.Registry,
 	}
 
 	result, err := commands.RunCleanWithPreparedScanResult(ctx, registry, prepared, categories, opts, nil)
+	var scanWarnings []string
+	for _, cat := range filtered.Categories {
+		scanWarnings = append(scanWarnings, cat.Warnings...)
+	}
+	if len(scanWarnings) > 0 {
+		result.HasErrors = true
+	}
 
 	revalidation := &commands.RevalidationSummary{
 		RevalidatedFiles: prepared.RevalidatedFiles,
@@ -206,6 +213,7 @@ func runUninstallNonInteractive(ctx context.Context, registry *cleaner.Registry,
 	}
 
 	if writeErr := commands.WriteCleanOutput(os.Stdout, commands.CleanOutput{
+		ScanWarnings: scanWarnings,
 		Result:       result,
 		Revalidation: revalidation,
 	}, output); writeErr != nil {
@@ -292,7 +300,9 @@ func writeUninstallAppListHuman(w io.Writer, apps []cleaner.AppTarget) error {
 				return err
 			}
 		}
-		line := fmt.Sprintf("%s %s", boldStyle.Render(app.Name), styles.Dim.Render("("+app.BundlePath+")"))
+		name := utils.SanitizeForTerminal(app.Name)
+		path := utils.SanitizeForTerminal(app.BundlePath)
+		line := fmt.Sprintf("%s %s", boldStyle.Render(name), styles.Dim.Render("("+path+")"))
 		if _, err := fmt.Fprintln(w, line); err != nil {
 			return err
 		}
@@ -302,20 +312,36 @@ func writeUninstallAppListHuman(w io.Writer, apps []cleaner.AppTarget) error {
 
 // resolveUninstallTarget matches the user's positional argument (an app name
 // or a bundle identifier) against the applications DiscoverInstalledApps
-// found, case-insensitively. Bundle ID is checked first because it is the
-// unambiguous identifier; name is the convenience fallback and can, in
-// principle, collide between two different vendors' apps -- an ambiguous
-// match is reported rather than guessed at.
+// found, case-insensitively. A bundle path identifies one installation. A
+// bundle ID or display name may match more than one installation, in which
+// case the user must provide one of the paths listed by the error.
 func resolveUninstallTarget(apps []cleaner.AppTarget, query string) (cleaner.AppTarget, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return cleaner.AppTarget{}, fmt.Errorf("no application specified")
 	}
 
+	var pathMatches []cleaner.AppTarget
+	for _, app := range apps {
+		if strings.EqualFold(app.BundlePath, query) {
+			pathMatches = append(pathMatches, app)
+		}
+	}
+	if len(pathMatches) == 1 {
+		return pathMatches[0], nil
+	}
+
+	var bundleIDMatches []cleaner.AppTarget
 	for _, app := range apps {
 		if strings.EqualFold(app.BundleID, query) {
-			return app, nil
+			bundleIDMatches = append(bundleIDMatches, app)
 		}
+	}
+	if len(bundleIDMatches) == 1 {
+		return bundleIDMatches[0], nil
+	}
+	if len(bundleIDMatches) > 1 {
+		return cleaner.AppTarget{}, ambiguousUninstallTargets(query, bundleIDMatches)
 	}
 
 	var nameMatches []cleaner.AppTarget
@@ -331,11 +357,20 @@ func resolveUninstallTarget(apps []cleaner.AppTarget, query string) (cleaner.App
 	case 1:
 		return nameMatches[0], nil
 	default:
-		var b strings.Builder
-		fmt.Fprintf(&b, "%q matches more than one installed application; specify the bundle id instead:\n", query)
-		for _, app := range nameMatches {
-			fmt.Fprintf(&b, "  %s (%s) at %s\n", app.Name, app.BundleID, app.BundlePath)
-		}
-		return cleaner.AppTarget{}, fmt.Errorf("%s", b.String())
+		return cleaner.AppTarget{}, ambiguousUninstallTargets(query, nameMatches)
 	}
+}
+
+// ambiguousUninstallTargets reports every matching installation. A bundle ID
+// can legitimately be installed in both /Applications and ~/Applications, so
+// neither a shared display name nor an identifier alone is enough to choose a
+// destructive target. The displayed bundle path is accepted as a query by
+// resolveUninstallTarget.
+func ambiguousUninstallTargets(query string, apps []cleaner.AppTarget) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%q matches more than one installed application; specify the bundle path instead:\n", utils.SanitizeForTerminal(query))
+	for _, app := range apps {
+		fmt.Fprintf(&b, "  %s (%s) at %s\n", utils.SanitizeForTerminal(app.Name), utils.SanitizeForTerminal(app.BundleID), utils.SanitizeForTerminal(app.BundlePath))
+	}
+	return fmt.Errorf("%s", b.String())
 }

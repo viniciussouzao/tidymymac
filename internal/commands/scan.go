@@ -23,6 +23,7 @@ type ScanOptions struct {
 
 // ScanCategoryResult represents the result of scanning a specific category, including metadata and any errors encountered.
 type ScanCategoryResult struct {
+	Warnings       []string            `json:"warnings,omitempty"`
 	Category       cleaner.Category    `json:"category"`
 	Name           string              `json:"name"`
 	RequireSudo    bool                `json:"requires_sudo"`
@@ -122,6 +123,11 @@ func RunScan(ctx context.Context, registry *cleaner.Registry, selected []string,
 			}
 
 			if scanResult != nil {
+				for _, warning := range scanResult.Errors {
+					if warning != nil {
+						item.Warnings = append(item.Warnings, warning.Error())
+					}
+				}
 				item.TotalSize = scanResult.TotalSize
 				item.TotalSizeHuman = utils.FormatBytes(scanResult.TotalSize)
 				item.TotalFiles = scanResult.TotalFiles
@@ -134,6 +140,9 @@ func RunScan(ctx context.Context, registry *cleaner.Registry, selected []string,
 			defer mu.Unlock()
 
 			result.Categories = append(result.Categories, item)
+			if len(item.Warnings) > 0 {
+				result.HasErrors = true
+			}
 			if scanErr != nil {
 				result.HasErrors = true
 			} else {
@@ -264,6 +273,11 @@ func writeTable(w io.Writer, result ScanResult, printAll bool) error {
 	for _, cat := range result.Categories {
 		if _, err := fmt.Fprintf(w, "== %s ==\n", cat.Name); err != nil {
 			return err
+		}
+		for _, warning := range cat.Warnings {
+			if _, err := fmt.Fprintf(w, "  warning: %s\n", utils.SanitizeForTerminal(warning)); err != nil {
+				return err
+			}
 		}
 
 		if cat.Err != nil {

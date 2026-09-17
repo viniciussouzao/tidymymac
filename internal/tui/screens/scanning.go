@@ -149,9 +149,16 @@ func (m ScanningModel) View() string {
 			sizeText = styles.Dim.Render("skipped")
 		}
 
-		line := fmt.Sprintf("  %s %-22s %s", icon, cat.Name, sizeText)
+		line := fmt.Sprintf("  %s %-22s %s", icon, utils.SanitizeForTerminal(cat.Name), sizeText)
 		b.WriteString(line)
 		b.WriteString("\n")
+		if cat.Result != nil {
+			for _, warning := range cat.Result.Errors {
+				if warning != nil {
+					b.WriteString(styles.Warning.Render("  warning: "+utils.SanitizeForTerminal(warning.Error())) + "\n")
+				}
+			}
+		}
 	}
 
 	b.WriteString("\n")

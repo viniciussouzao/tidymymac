@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,10 @@ type AppUninstaller struct {
 	homeDir         string
 	bundleIDReader  func(context.Context, string) (string, error)
 	pathSizeFetcher func(context.Context, string) (int64, error)
+	// installedAppsFinder detects another installation using the same bundle
+	// identifier. Such installations share the same Library leftovers, so
+	// those leftovers must remain while either copy exists.
+	installedAppsFinder func(context.Context) ([]AppTarget, error)
 
 	// confidenceMu guards confidenceIndex. Scan publishes a whole new map while
 	// a review screen may be calling ExplainCandidate concurrently, so the field
@@ -62,7 +67,10 @@ func NewAppUninstaller(target AppTarget) *AppUninstaller {
 		homeDir:         home,
 		bundleIDReader:  readAppBundleID,
 		pathSizeFetcher: getPathSize,
-		processChecker:  safety.NewProcessChecker(),
+		installedAppsFinder: func(ctx context.Context) ([]AppTarget, error) {
+			return DiscoverInstalledApps(ctx, nil, nil)
+		},
+		processChecker: safety.NewProcessChecker(),
 	}
 }
 
@@ -164,6 +172,11 @@ func (c *AppUninstaller) setDefaults() {
 	if c.pathSizeFetcher == nil {
 		c.pathSizeFetcher = getPathSize
 	}
+	if c.installedAppsFinder == nil {
+		c.installedAppsFinder = func(ctx context.Context) ([]AppTarget, error) {
+			return DiscoverInstalledApps(ctx, nil, nil)
+		}
+	}
 	if c.processChecker == nil {
 		c.processChecker = safety.NewProcessChecker()
 	}
@@ -212,11 +225,25 @@ func (c *AppUninstaller) Scan(ctx context.Context, progress func(ScanProgress)) 
 	}
 
 	if c.homeDir != "" && (c.target.BundleID != "" || c.target.Name != "") {
-		leftovers, err := c.findLeftoverCandidates(ctx)
-		if err != nil {
-			return result, err
+		otherCopy, err := c.hasOtherInstalledCopy(ctx)
+		switch {
+		case err != nil:
+			// Discovery can be incomplete (for example, a protected subtree
+			// under /Applications). Keep the chosen bundle in the plan but
+			// fail closed for its potentially shared leftovers.
+			result.Errors = append(result.Errors, fmt.Errorf("leftovers for %s were excluded because another installation could not be ruled out: %w", c.targetLabel(), err))
+		case otherCopy:
+			// A user may deliberately uninstall one of two copies with the same
+			// bundle ID. Its bundle is safe to remove, but its Library entries
+			// belong to the remaining copy as well and must not be offered.
+			result.Errors = append(result.Errors, fmt.Errorf("leftovers for %s were excluded because another installation with the same bundle identifier remains", c.targetLabel()))
+		default:
+			leftovers, err := c.findLeftoverCandidates(ctx)
+			if err != nil {
+				return result, err
+			}
+			candidates = append(candidates, leftovers...)
 		}
-		candidates = append(candidates, leftovers...)
 	}
 
 	for _, candidate := range candidates {
@@ -245,6 +272,30 @@ func (c *AppUninstaller) Scan(ctx context.Context, progress func(ScanProgress)) 
 	return result, nil
 }
 
+// hasOtherInstalledCopy reports whether an installation other than target uses
+// the same bundle ID. It is intentionally checked during Scan, immediately
+// before Library leftovers would be proposed for deletion.
+func (c *AppUninstaller) hasOtherInstalledCopy(ctx context.Context) (bool, error) {
+	if strings.TrimSpace(c.target.BundleID) == "" || strings.TrimSpace(c.target.BundlePath) == "" {
+		return false, nil
+	}
+	c.setDefaults()
+	apps, err := c.installedAppsFinder(ctx)
+	if err != nil {
+		return false, err
+	}
+	targetPath := filepath.Clean(c.target.BundlePath)
+	for _, app := range apps {
+		if !strings.EqualFold(app.BundleID, c.target.BundleID) {
+			continue
+		}
+		if !strings.EqualFold(filepath.Clean(app.BundlePath), targetPath) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Clean removes the selected entries. Errors on individual entries are
 // accumulated and never abort the batch; a dry run touches nothing.
 func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun bool, progress func(CleanProgress)) (*CleanResult, error) {
@@ -255,6 +306,22 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 	start := time.Now()
 	result := &CleanResult{Category: CategoryAppUninstall, DryRun: dryRun}
 	total := totalSize(entries)
+	var leftoversBlocked error
+	if !dryRun {
+		for _, entry := range entries {
+			if filepath.Clean(entry.Path) == filepath.Clean(c.target.BundlePath) {
+				continue
+			}
+			otherCopy, err := c.hasOtherInstalledCopy(ctx)
+			switch {
+			case err != nil:
+				leftoversBlocked = fmt.Errorf("could not rule out another installation: %w", err)
+			case otherCopy:
+				leftoversBlocked = fmt.Errorf("another installation with the same bundle identifier remains")
+			}
+			break
+		}
+	}
 
 	// Deleting the files of a running app corrupts its state, so the check
 	// guards every removal below. A dry run touches nothing, so it does not pay
@@ -299,6 +366,10 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 	for i, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return result, err
+		}
+		if leftoversBlocked != nil && filepath.Clean(entry.Path) != filepath.Clean(c.target.BundlePath) {
+			result.Errors = append(result.Errors, fmt.Errorf("preserving %s: %w", entry.Path, leftoversBlocked))
+			continue
 		}
 
 		// Defence in depth. Shared data (a Group Container used by more than one

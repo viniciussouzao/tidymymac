@@ -23,7 +23,7 @@ import (
 // cleaner.DefaultRegistry() -- see docs/ARCHITECTURE.md's "Registry" section
 // for why CategoryAppUninstall is deliberately excluded from the default one.
 var uninstallCmd = &cobra.Command{
-	Use:   "uninstall [app]",
+	Use:   "uninstall [app-or-bundle-path]",
 	Short: "Remove an installed application and the leftovers it scattered across your Mac",
 	Long: `Remove an installed application's .app bundle plus the support files,
 caches and preferences it left under ~/Library, scored by how confident
@@ -107,7 +107,7 @@ $ tidymymac uninstall com.acme.foo --output json
 		}
 
 		if len(args) != 1 {
-			return fmt.Errorf("uninstall requires exactly one application name or bundle id argument (or --list to see discovered applications) when --output is set")
+			return fmt.Errorf("uninstall requires exactly one application name, bundle id, or bundle path argument (or --list to see discovered applications) when --output is set")
 		}
 
 		apps, err := cleaner.DiscoverInstalledApps(ctx, nil, nil)

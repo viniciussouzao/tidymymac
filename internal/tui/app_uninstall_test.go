@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -11,6 +12,82 @@ import (
 	"github.com/viniciussouzao/tidymymac/internal/config"
 	"github.com/viniciussouzao/tidymymac/internal/tui/screens"
 )
+
+func TestUninstallScanDiscardsSupersededResult(t *testing.T) {
+	a := App{
+		ctx:           t.Context(),
+		cfg:           &config.Config{},
+		uninstallFlow: true,
+		scanResults:   make(map[cleaner.Category]*cleaner.ScanResult),
+	}
+	a.startUninstallScan(cleaner.AppTarget{Name: "A", BundlePath: "/Applications/A.app"})
+	firstGeneration := a.uninstallScanGeneration
+	firstCtx := a.uninstallScanCtx
+	a.startUninstallScan(cleaner.AppTarget{Name: "B", BundlePath: "/Applications/B.app"})
+
+	if err := firstCtx.Err(); err == nil {
+		t.Fatal("starting B did not cancel A's scan")
+	}
+	model, _ := a.handleScanComplete(scanCompleteMsg{
+		category:   cleaner.CategoryAppUninstall,
+		generation: firstGeneration,
+		result:     &cleaner.ScanResult{Category: cleaner.CategoryAppUninstall, Entries: []cleaner.FileEntry{{Path: "/Applications/A.app"}}},
+	})
+	got := model.(App)
+	if got.scanningScr.AllDone() {
+		t.Fatal("a stale result marked B's scan complete")
+	}
+	if len(got.scanResults) != 0 {
+		t.Fatalf("stale result was recorded: %+v", got.scanResults)
+	}
+}
+
+func TestUninstallIgnoresStaleRunningAppWarning(t *testing.T) {
+	a := App{uninstallFlow: true, uninstallScanGeneration: 2}
+	model, _ := a.Update(targetRunningMsg{running: true, generation: 1})
+	if model.(App).reviewScr.TargetRunning {
+		t.Fatal("stale running-app warning was applied to the new target")
+	}
+}
+
+func TestUninstallPickerFitsSmallTerminal(t *testing.T) {
+	for _, execute := range []bool{false, true} {
+		for _, height := range []int{1, 4, 8, 12, 14, 24, 29, 30, 35, 40} {
+			a := App{executeMode: execute, currentScreen: screenAppPicker, appPickerScr: screens.NewAppPicker(manyUninstallApps(80))}
+			a.appPickerScr.SetSize(80, height)
+			for i := 0; i < 80; i++ {
+				if got := strings.Count(a.View(), "\n") + 1; got > height {
+					t.Fatalf("execute=%v cursor=%d: rendered %d rows in %d", execute, i, got, height)
+				}
+				a.appPickerScr.ScrollDown()
+			}
+		}
+	}
+}
+
+func TestUninstallScanningSanitizesNameAndShowsWarnings(t *testing.T) {
+	a := App{ctx: t.Context()}
+	a.startUninstallScan(cleaner.AppTarget{Name: "Foo\nFORGED"})
+	a.scanningScr.UpdateScanResult(cleaner.CategoryAppUninstall, &cleaner.ScanResult{
+		Category: cleaner.CategoryAppUninstall,
+		Errors:   []error{fmt.Errorf("leftovers excluded\nunsafe")},
+	}, nil)
+	view := a.View()
+	if strings.Contains(view, "Foo\nFORGED") || strings.Contains(view, "excluded\nunsafe") {
+		t.Fatalf("unsafe output: %q", view)
+	}
+	if !strings.Contains(view, `Foo\nFORGED`) || !strings.Contains(view, `warning: leftovers excluded\nunsafe`) {
+		t.Fatalf("missing escaped name or warning: %q", view)
+	}
+}
+
+func manyUninstallApps(n int) []cleaner.AppTarget {
+	apps := make([]cleaner.AppTarget, n)
+	for i := range apps {
+		apps[i] = cleaner.AppTarget{Name: fmt.Sprintf("App%03d", i), BundleID: fmt.Sprintf("com.acme.app%03d", i)}
+	}
+	return apps
+}
 
 // TestNewUninstallApp_NoTarget_OpensAppPicker covers the interactive entry
 // point of the Smart Uninstall flow: `tidymymac uninstall` with no app

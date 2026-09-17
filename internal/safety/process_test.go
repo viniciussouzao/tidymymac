@@ -35,6 +35,11 @@ func TestIsRunning(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "nested helper inside the bundle matches",
+			target: ProcessTarget{BundlePath: "/Applications/Acme Editor.app"},
+			want:   true,
+		},
+		{
 			name:   "trailing separator in bundle path still matches",
 			target: ProcessTarget{BundlePath: "/Applications/Acme Editor.app/"},
 			want:   true,
@@ -75,7 +80,11 @@ func TestIsRunning(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			checker := checkerWith(running, nil)
+			processes := running
+			if tt.name == "nested helper inside the bundle matches" {
+				processes = []processInfo{{execPath: "/Applications/Acme Editor.app/Contents/Frameworks/Acme Helper.app/Contents/MacOS/Acme Helper"}}
+			}
+			checker := checkerWith(processes, nil)
 
 			got, err := checker.IsRunning(t.Context(), tt.target)
 			if err != nil {
@@ -213,10 +222,11 @@ func TestIsRunningMatchesLongBundlePath(t *testing.T) {
 		}
 	})
 
-	t.Run("truncated path from a multi-column listing would not match", func(t *testing.T) {
-		// Exactly what `ps -axo pid=,comm=` used to hand us: 120 columns with
-		// the tail replaced by "...". Documented here so the cost of adding a
-		// column back to the ps invocation stays visible.
+	t.Run("truncated path still protects when the bundle prefix is intact", func(t *testing.T) {
+		// This fixture keeps the whole bundle prefix but truncates the executable
+		// name. The broader bundle match must still refuse deletion; a very long
+		// bundle path can be truncated before the separator, which is why the
+		// real lister must continue requesting only comm=.
 		truncated := longBundleExecPath[:117] + "..."
 		checker := checkerWith(parseProcessList(truncated+"\n"), nil)
 
@@ -224,8 +234,8 @@ func TestIsRunningMatchesLongBundlePath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("IsRunning() error: %v", err)
 		}
-		if got {
-			t.Fatal("a truncated ps line unexpectedly matched; the fixture no longer models the bug")
+		if !got {
+			t.Fatal("a process within the intact bundle prefix was not detected")
 		}
 	})
 }

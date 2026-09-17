@@ -107,6 +107,7 @@ type RevalidationSummary struct {
 
 // CleanOutput represents the output of the cleaning process, including results and optional revalidation summary.
 type CleanOutput struct {
+	ScanWarnings []string             `json:"scan_warnings,omitempty"`
 	Result       CleanResult          `json:"result"`
 	Revalidation *RevalidationSummary `json:"revalidation,omitempty"`
 }

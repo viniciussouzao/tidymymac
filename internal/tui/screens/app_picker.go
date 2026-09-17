@@ -7,6 +7,7 @@ import (
 
 	"github.com/viniciussouzao/tidymymac/internal/cleaner"
 	"github.com/viniciussouzao/tidymymac/internal/tui/styles"
+	"github.com/viniciussouzao/tidymymac/pkg/utils"
 )
 
 // AppPickerModel lets the user choose a single installed application to run
@@ -20,6 +21,7 @@ type AppPickerModel struct {
 	ScrollPos int
 	Width     int
 	Height    int
+	Compact   bool
 }
 
 // appPickerReservedLines is how much vertical space View() assumes is
@@ -36,6 +38,10 @@ type AppPickerModel struct {
 // of installed apps.
 const appPickerReservedLines = 30
 
+// appPickerCompactReservedLines covers the compact App.View header (the dry
+// run banner when present) and this screen's title, indicators and help.
+const appPickerCompactReservedLines = 14
+
 // NewAppPicker builds a picker over the given discovered applications. apps
 // may be empty (nothing found, or discovery failed) -- View handles that case
 // explicitly rather than assuming a non-empty list. The list is sorted by
@@ -51,15 +57,25 @@ func NewAppPicker(apps []cleaner.AppTarget) AppPickerModel {
 }
 
 // visibleRows returns how many app rows View() may render given the current
-// Height, always leaving room for appPickerReservedLines. Height is zero
-// before the first tea.WindowSizeMsg arrives, and the resulting negative
-// budget falls back to a fixed value rather than rendering nothing.
+// Height, always leaving room for the surrounding chrome. Height is zero
+// before the first tea.WindowSizeMsg arrives, so only that unknown initial
+// state uses a fixed preview window. A known small terminal gets a smaller,
+// real window instead of overflowing it.
 func (m AppPickerModel) visibleRows() int {
-	viewHeight := m.Height - appPickerReservedLines
-	if viewHeight < 5 {
-		viewHeight = 20
+	if m.Height == 0 {
+		return 20
 	}
-	return viewHeight
+	if m.Height <= appPickerCompactReservedLines {
+		return max(1, m.Height-3)
+	}
+	reserved := appPickerReservedLines
+	if m.Compact {
+		reserved = appPickerCompactReservedLines
+	}
+	if rows := m.Height - reserved; rows > 0 {
+		return rows
+	}
+	return 1
 }
 
 // syncScroll adjusts ScrollPos so the row under Cursor stays within the
@@ -106,10 +122,13 @@ func (m AppPickerModel) Selected() (cleaner.AppTarget, bool) {
 	return m.Apps[m.Cursor], true
 }
 
-// SetSize updates the dimensions.
+// SetSize updates the dimensions and switches to the compact picker layout
+// when the normal global header would consume too much of the terminal.
 func (m *AppPickerModel) SetSize(w, h int) {
 	m.Width = w
 	m.Height = h
+	m.Compact = h > 0 && h < appPickerReservedLines
+	m.syncScroll()
 }
 
 // View renders the picker screen. An empty app list is rendered as an
@@ -119,6 +138,19 @@ func (m *AppPickerModel) SetSize(w, h int) {
 // appPickerReservedLines.
 func (m AppPickerModel) View() string {
 	var b strings.Builder
+	if m.Height > 0 && m.Height <= appPickerCompactReservedLines {
+		b.WriteString("Uninstall an application\n")
+		end := min(len(m.Apps), m.ScrollPos+m.visibleRows())
+		for i := m.ScrollPos; i < end; i++ {
+			cursor := "  "
+			if i == m.Cursor {
+				cursor = "> "
+			}
+			b.WriteString(cursor + utils.SanitizeForTerminal(m.Apps[i].Name) + "\n")
+		}
+		b.WriteString("↑/↓ navigate · enter select · q quit")
+		return b.String()
+	}
 
 	b.WriteString(styles.Title.Render("Uninstall an application"))
 	b.WriteString("\n\n")
@@ -156,13 +188,13 @@ func (m AppPickerModel) View() string {
 	for i := start; i < end; i++ {
 		app := m.Apps[i]
 		cursor := "  "
-		name := app.Name
+		name := utils.SanitizeForTerminal(app.Name)
 		if i == m.Cursor {
 			cursor = styles.Cursor.Render("> ")
 			name = styles.Cursor.Render(name)
 		}
 
-		line := fmt.Sprintf("%s %-30s %s", cursor, name, styles.Dim.Render(app.BundleID))
+		line := fmt.Sprintf("%s %-30s %s", cursor, name, styles.Dim.Render(utils.SanitizeForTerminal(app.BundleID)))
 		b.WriteString(line)
 		b.WriteString("\n")
 	}

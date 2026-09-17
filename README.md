@@ -198,7 +198,8 @@ tidymymac clean --execute --output json --prompt-sudo
 Removes an application's `.app` bundle plus the support files, caches and preferences it
 scattered under `~/Library`, scored by how confident TidyMyMac is that each item actually
 belongs to it. Dry-run by default; destructive only with `--execute`, same as `clean`.
-Currently requires `--output json` (the interactive review screen is planned).
+Without `--output`, it opens an interactive app picker and review screen. Use
+`--output json` for machine-readable output.
 
 ```bash
 # List every third-party application TidyMyMac can discover
@@ -216,7 +217,18 @@ tidymymac uninstall Caffeine --execute --output json --min-confidence review
 
 # Match by bundle identifier instead of display name
 tidymymac uninstall net.domzilla.caffeine --output json
+
+# If the same bundle identifier is installed in more than one location,
+# choose the exact installation path shown by --list. Its shared Library
+# leftovers stay in place while another copy remains.
+tidymymac uninstall /Applications/Caffeine.app --output json
 ```
+
+Other installations are checked during scanning and again before deleting
+leftovers. If another copy exists or discovery fails, those files are preserved.
+The TUI shows the reason during scanning; JSON includes `scan_warnings` and
+sets `result.has_errors` to `true` for an incomplete scan, with a nonzero exit
+status. The selected app bundle can still be removed if its safety checks pass.
 
 #### `profile` — bundle categories and project paths
 

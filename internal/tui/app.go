@@ -38,6 +38,9 @@ type scanCompleteMsg struct {
 	category cleaner.Category
 	result   *cleaner.ScanResult
 	err      error
+	// generation identifies the Smart Uninstall selection that started this
+	// scan. Zero is reserved for ordinary dashboard scans.
+	generation uint64
 }
 
 type cleanCompleteMsg struct {
@@ -60,8 +63,9 @@ type healthInfoMsg struct {
 // side-channel exists, and warnIfTargetRunning in cmd/uninstall_output.go for
 // the CLI's equivalent, earlier check.
 type targetRunningMsg struct {
-	running bool
-	err     error
+	running    bool
+	err        error
+	generation uint64
 }
 
 // elevateCompleteMsg carries the outcome of a single elevate.Invoke call
@@ -135,6 +139,13 @@ type App struct {
 	// case, the two places that would otherwise route back to a
 	// screenDashboard this flow never initializes.
 	uninstallFlow bool
+
+	// Smart Uninstall replaces its single cleaner whenever the user chooses a
+	// different app. Keep the child context and a monotonic generation so a
+	// result from an abandoned selection cannot finish the new scan.
+	uninstallScanCtx        context.Context
+	uninstallScanCancel     context.CancelFunc
+	uninstallScanGeneration uint64
 
 	// reviewScanResults is the exact scan snapshot the review screen was
 	// built from. Cleaning (and, through it, the elevate.Plan sent to root)
@@ -294,6 +305,12 @@ func NewUninstallApp(parent context.Context, execute bool, cfg *config.Config, t
 // Called both from NewUninstallApp (target supplied on the command line) and
 // from updateAppPicker (target chosen interactively from the picker list).
 func (a *App) startUninstallScan(target cleaner.AppTarget) {
+	if a.uninstallScanCancel != nil {
+		a.uninstallScanCancel()
+	}
+	a.uninstallScanGeneration++
+	a.uninstallScanCtx, a.uninstallScanCancel = context.WithCancel(a.ctx)
+
 	registry := cleaner.NewRegistry()
 	registry.Register(cleaner.NewAppUninstaller(target))
 	a.registry = registry
@@ -302,6 +319,15 @@ func (a *App) startUninstallScan(target cleaner.AppTarget) {
 	a.scanningScr.SetSize(a.width, a.height)
 	a.reviewBuilt = false // a fresh target invalidates any previous review state
 	a.currentScreen = screenScanning
+}
+
+func (a *App) cancelUninstallScan() {
+	if a.uninstallScanCancel != nil {
+		a.uninstallScanCancel()
+		a.uninstallScanCancel = nil
+	}
+	// Any completion queued after cancellation belongs to no active target.
+	a.uninstallScanGeneration++
 }
 
 // Init is the initial command that runs when the TUI starts. It can be used to kick off any setup tasks or initial scans.
@@ -317,8 +343,14 @@ func (a App) Init() tea.Cmd {
 	switch a.currentScreen {
 	case screenScanning:
 		cmds := []tea.Cmd{a.spinner.Tick, a.scanningScr.Spinner.Tick}
+		scanCtx := a.ctx
+		generation := uint64(0)
+		if a.uninstallFlow {
+			scanCtx = a.uninstallScanCtx
+			generation = a.uninstallScanGeneration
+		}
 		for _, c := range a.registry.All() {
-			cmds = append(cmds, scanCategoryCmd(a.ctx, c))
+			cmds = append(cmds, scanCategoryCmd(scanCtx, c, generation))
 		}
 		return tea.Batch(cmds...)
 
@@ -333,7 +365,7 @@ func (a App) Init() tea.Cmd {
 
 		for _, c := range a.registry.All() {
 			a.dashboard.SetCategoryScanning(string(c.Category()))
-			cmds = append(cmds, scanCategoryCmd(a.ctx, c))
+			cmds = append(cmds, scanCategoryCmd(a.ctx, c, 0))
 		}
 
 		a.scanning = true
@@ -342,13 +374,14 @@ func (a App) Init() tea.Cmd {
 	}
 }
 
-func scanCategoryCmd(ctx context.Context, c cleaner.Cleaner) tea.Cmd {
+func scanCategoryCmd(ctx context.Context, c cleaner.Cleaner, generation uint64) tea.Cmd {
 	return func() tea.Msg {
 		result, err := c.Scan(ctx, nil)
 		return scanCompleteMsg{
-			category: c.Category(),
-			result:   result,
-			err:      err,
+			category:   c.Category(),
+			result:     result,
+			err:        err,
+			generation: generation,
 		}
 	}
 }
@@ -373,10 +406,10 @@ type targetRunningChecker interface {
 // block the whole event loop for however long that takes -- the same
 // reasoning scanCategoryCmd and every other tea.Cmd in this file already
 // follows.
-func checkTargetRunningCmd(ctx context.Context, checker targetRunningChecker) tea.Cmd {
+func checkTargetRunningCmd(ctx context.Context, checker targetRunningChecker, generation uint64) tea.Cmd {
 	return func() tea.Msg {
 		running, err := checker.TargetIsRunning(ctx)
-		return targetRunningMsg{running: running, err: err}
+		return targetRunningMsg{running: running, err: err, generation: generation}
 	}
 }
 
@@ -409,12 +442,9 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case targetRunningMsg:
-		// A stale result (e.g. the user backed out of screenReview and
-		// re-scanned a different target before this arrived) is harmless to
-		// apply here: it only ever sets an informational banner field on
-		// a.reviewScr, and a fresh NewReview call (see updateScanning)
-		// rebuilds reviewScr from scratch on the next confirm, discarding
-		// whatever this set. Nothing here gates Confirm or Clean either way.
+		if msg.generation != 0 && msg.generation != a.uninstallScanGeneration {
+			return a, nil
+		}
 		a.reviewScr.TargetRunning = msg.running
 		a.reviewScr.TargetRunningCheckErr = msg.err
 		return a, nil
@@ -473,6 +503,9 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a App) handleScanComplete(msg scanCompleteMsg) (tea.Model, tea.Cmd) {
+	if msg.generation != 0 && msg.generation != a.uninstallScanGeneration {
+		return a, nil
+	}
 	if msg.result != nil {
 		msg.result.Entries = a.cfg.Tag(msg.result.Entries)
 		a.scanResults[msg.category] = msg.result
@@ -1002,7 +1035,7 @@ func (a App) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				if result, exists := a.scanResults[cleaner.Category(id)]; exists {
 					a.scanningScr.UpdateScanResult(cleaner.Category(id), result, nil)
 				} else {
-					cmds = append(cmds, scanCategoryCmd(a.ctx, c))
+					cmds = append(cmds, scanCategoryCmd(a.ctx, c, 0))
 				}
 			}
 			return a, tea.Batch(cmds...)
@@ -1039,7 +1072,7 @@ func (a App) updateScanning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				if a.uninstallFlow {
 					if c, ok := a.registry.Get(cleaner.CategoryAppUninstall); ok {
 						if checker, ok := c.(targetRunningChecker); ok {
-							cmd = checkTargetRunningCmd(a.ctx, checker)
+							cmd = checkTargetRunningCmd(a.ctx, checker, a.uninstallScanGeneration)
 						}
 					}
 				}
@@ -1054,6 +1087,7 @@ func (a App) updateScanning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if a.uninstallFlow {
 			// There is no dashboard in this flow (see uninstallFlow's doc
 			// comment) -- screenAppPicker is its equivalent starting point.
+			a.cancelUninstallScan()
 			a.currentScreen = screenAppPicker
 			return a, nil
 		}
@@ -1087,7 +1121,7 @@ func (a App) updateAppPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return a, nil
 		}
-		return a, tea.Batch(a.scanningScr.Spinner.Tick, scanCategoryCmd(a.ctx, c))
+		return a, tea.Batch(a.scanningScr.Spinner.Tick, scanCategoryCmd(a.uninstallScanCtx, c, a.uninstallScanGeneration))
 	}
 
 	return a, nil
@@ -1279,7 +1313,11 @@ func (a App) updateReview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// to the dashboard instead, matching the "esc: back to
 			// dashboard" hint this state's own View() already shows, so
 			// re-selecting the category actually re-scans.
-			a.currentScreen = screenDashboard
+			if a.uninstallFlow {
+				a.currentScreen = screenAppPicker
+			} else {
+				a.currentScreen = screenDashboard
+			}
 			return a, nil
 		}
 		a.currentScreen = screenScanning
@@ -1536,7 +1574,7 @@ func (a App) updateSummary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		cmds := []tea.Cmd{a.spinner.Tick, gatherHealthInfoCmd(a.ctx)}
 		for _, c := range a.registry.All() {
 			a.dashboard.SetCategoryScanning(string(c.Category()))
-			cmds = append(cmds, scanCategoryCmd(a.ctx, c))
+			cmds = append(cmds, scanCategoryCmd(a.ctx, c, 0))
 		}
 		a.scanning = true
 		return a, tea.Batch(cmds...)
@@ -1638,12 +1676,23 @@ func waitForCleanMsgCmd(msgCh <-chan tea.Msg) tea.Cmd {
 }
 
 func (a App) View() string {
-	// Global header with ASCII logo and tagline
-	header := styles.RenderLogo() + "\n" + styles.RenderTagLine() + "\n\n"
+	if a.currentScreen == screenAppPicker && a.appPickerScr.Height > 0 && a.appPickerScr.Height < 4 {
+		return "Enlarge terminal · q quit"
+	}
+	// A logo taller than a small terminal leaves the picker unusable. The
+	// picker retains the dry-run banner and its own title/help in this compact
+	// layout, while larger terminals keep the normal branded header.
+	header := ""
+	if a.currentScreen != screenAppPicker || !a.appPickerScr.Compact {
+		header = styles.RenderLogo() + "\n" + styles.RenderTagLine() + "\n\n"
+	}
 
 	var banner string
 	if !a.executeMode {
 		banner = styles.DryRunBanner.Render("DRY RUN MODE - No files will be deleted. Run 'tidymymac execute' to clean.") + "\n"
+		if a.currentScreen == screenAppPicker && a.appPickerScr.Height > 0 && a.appPickerScr.Height <= 14 {
+			banner = "DRY RUN · no files will be deleted\n"
+		}
 	}
 
 	var content string

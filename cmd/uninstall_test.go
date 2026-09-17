@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -150,6 +151,22 @@ func TestResolveUninstallTarget(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "more than one") {
 			t.Errorf("error = %v, want it to mention the ambiguity", err)
+		}
+	})
+
+	t.Run("duplicate bundle id requires an installation path", func(t *testing.T) {
+		duplicate := append([]cleaner.AppTarget{}, apps[:2]...)
+		duplicate = append(duplicate, cleaner.AppTarget{Name: "Foo copy", BundleID: "com.acme.foo", BundlePath: "/Users/test/Applications/Foo.app"})
+		if _, err := resolveUninstallTarget(duplicate, "com.acme.foo"); err == nil {
+			t.Fatal("expected duplicate bundle id to be rejected")
+		}
+
+		got, err := resolveUninstallTarget(duplicate, "/Users/test/Applications/Foo.app")
+		if err != nil {
+			t.Fatalf("resolve by bundle path: %v", err)
+		}
+		if got.BundlePath != "/Users/test/Applications/Foo.app" {
+			t.Fatalf("got %q, want the explicitly selected installation", got.BundlePath)
 		}
 	})
 
@@ -449,6 +466,24 @@ func TestWriteUninstallAppListHuman_ShowsPathWithBlankLineBetweenEntries(t *test
 	}
 }
 
+func TestWriteUninstallAppListHuman_SanitizesUntrustedValues(t *testing.T) {
+	apps := []cleaner.AppTarget{{
+		Name:       "Foo\nforged row",
+		BundlePath: "/Applications/Foo\x1b[2J.app",
+	}}
+	var buf strings.Builder
+	if err := writeUninstallAppListHuman(&buf, apps); err != nil {
+		t.Fatalf("writeUninstallAppListHuman() error: %v", err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "Foo\nforged") || strings.Contains(out, "\x1b") {
+		t.Fatalf("terminal control sequence was rendered verbatim: %q", out)
+	}
+	if !strings.Contains(out, `Foo\nforged row`) || !strings.Contains(out, `\e[2J`) {
+		t.Fatalf("output did not render visible escapes: %q", out)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Command wiring (flag validation, end-to-end RunE) -- mirrors the style of
 // TestCommandsReturnOutputErrors in output_errors_test.go.
@@ -654,9 +689,10 @@ func TestResolveUninstallInteractiveTarget_UnknownApp(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 type fakeUninstallCleaner struct {
-	entry      cleaner.FileEntry
-	confidence cleaner.Confidence
-	target     cleaner.AppTarget
+	scanWarnings []error
+	entry        cleaner.FileEntry
+	confidence   cleaner.Confidence
+	target       cleaner.AppTarget
 
 	skipOnClean bool
 	skipReason  string
@@ -673,6 +709,7 @@ func (f *fakeUninstallCleaner) DeletesWholeDomain() bool   { return false }
 
 func (f *fakeUninstallCleaner) Scan(ctx context.Context, progress func(cleaner.ScanProgress)) (*cleaner.ScanResult, error) {
 	return &cleaner.ScanResult{
+		Errors:     f.scanWarnings,
 		Category:   cleaner.CategoryAppUninstall,
 		Entries:    []cleaner.FileEntry{f.entry},
 		TotalFiles: 1,
@@ -765,6 +802,22 @@ func captureStderr(t *testing.T) func() string {
 	}
 	t.Cleanup(func() { stop() })
 	return stop
+}
+
+func TestUninstallJSONPreservesScanWarnings(t *testing.T) {
+	registry, f := newFakeUninstallFixture(t, func(f *fakeUninstallCleaner) {
+		f.scanWarnings = []error{fmt.Errorf("leftovers excluded: another installation remains")}
+	})
+	withExecuteFlag(t, false)
+	stop := captureStdout(t)
+	err := runUninstallNonInteractive(t.Context(), registry, f, "safe", true, "json")
+	out := decodeCleanOutput(t, stop())
+	if err == nil || !out.Result.HasErrors || len(out.ScanWarnings) != 1 {
+		t.Fatalf("partial scan was not reported: output=%+v err=%v", out, err)
+	}
+	if out.ScanWarnings[0] != f.scanWarnings[0].Error() {
+		t.Fatalf("warning lost: %v", out.ScanWarnings)
+	}
 }
 
 func TestRunUninstallNonInteractive_Skipped_Execute_FailsExitCode(t *testing.T) {

@@ -20,7 +20,7 @@ type ProcessTarget struct {
 	BundleID string
 	// BundlePath is the on-disk bundle (e.g. /Applications/Foo.app). It is what
 	// the match is actually based on: the executable of a running process must
-	// live inside <BundlePath>/Contents/MacOS.
+	// live somewhere inside this bundle, including nested helper applications.
 	BundlePath string
 }
 
@@ -51,7 +51,8 @@ func NewProcessChecker() ProcessChecker {
 }
 
 // IsRunning reports whether any running process executes a binary that lives
-// inside the target bundle's Contents/MacOS directory.
+// inside the target bundle. That includes helpers nested under Contents, which
+// can keep using the bundle after its main executable has exited.
 //
 // Matching on the executable path (instead of the process name) avoids the
 // classic false positive of two vendors shipping similarly named apps.
@@ -83,7 +84,7 @@ func (d *defaultProcessChecker) IsRunning(ctx context.Context, target ProcessTar
 		return false, err
 	}
 
-	prefix := filepath.Join(filepath.Clean(target.BundlePath), "Contents", "MacOS") + string(filepath.Separator)
+	prefix := filepath.Clean(target.BundlePath) + string(filepath.Separator)
 	for _, p := range processes {
 		if p.execPath == "" {
 			continue
@@ -105,10 +106,10 @@ func (d *defaultProcessChecker) IsRunning(ctx context.Context, target ProcessTar
 // a multi-column listing to the terminal width (120 columns when there is no
 // tty), replacing the tail of the line with "..." -- so `ps -axo pid=,comm=`
 // silently mangles every executable path longer than ~114 characters, which is
-// routine for a bundle under a long home directory. A truncated path never
-// matches the <bundle>/Contents/MacOS/ prefix, so IsRunning would answer
-// "not running" for an app that is running: the guard would fail OPEN, which is
-// the exact opposite of its contract. With a single `comm=` column ps emits the
+// routine for a bundle under a long home directory. When truncation cuts a
+// bundle path before its trailing separator, IsRunning can answer "not
+// running" for an app that is running: the guard would fail OPEN, which is the
+// exact opposite of its contract. With a single `comm=` column ps emits the
 // full path. Do not add columns back here.
 func listRunningProcesses(ctx context.Context) ([]processInfo, error) {
 	out, err := exec.CommandContext(ctx, "ps", "-axo", "comm=").Output()

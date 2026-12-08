@@ -48,7 +48,7 @@ func TestPassesMinConfidence(t *testing.T) {
 		// docs/ARCHITECTURE.md's Confidence section and passesMinConfidence's
 		// own doc comment). filterEntriesByConfidence already keeps this from
 		// happening in practice by checking ExplainCandidate's ok first, but
-		// this pins the fail-closed behaviour of the function itself too.
+		// this pins the fail-closed behavior of the function itself too.
 		{"caution/zero-value", "caution", cleaner.Confidence{}, false},
 	}
 

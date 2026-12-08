@@ -257,7 +257,7 @@ func TestAppUninstallerCleanDryRunUnaffectedByUnknownBundlePath(t *testing.T) {
 	assertStillOnDisk(t, filePath, dirPath)
 }
 
-// Defence in depth for the "shared data is never deleted" rule. The bands are
+// Defense in depth for the "shared data is never deleted" rule. The bands are
 // advice; this makes them binding for a caller that hands Clean an unfiltered
 // batch. The shared entry must survive, and the rest of the batch must still go
 // through -- one refusal never aborts the batch.

@@ -78,7 +78,7 @@ type AppUninstaller struct {
 
 	// confidenceMu guards confidenceIndex. Scan publishes a whole new map while
 	// a review screen may be calling ExplainCandidate concurrently, so the field
-	// needs real synchronisation and not just an atomic-looking assignment.
+	// needs real synchronization and not just an atomic-looking assignment.
 	confidenceMu sync.RWMutex
 	// confidenceIndex holds the per-entry evidence scoring produced by the
 	// last Scan, keyed by FileEntry.Path, and is what ExplainCandidate reads.
@@ -517,7 +517,7 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 			continue
 		}
 
-		// Defence in depth. Shared data (a Group Container used by more than one
+		// Defense in depth. Shared data (a Group Container used by more than one
 		// app) always scores as Caution, but that verdict is only advice: the
 		// CLI and the review screen are expected to filter it out long before
 		// Clean runs. This refusal makes the rule binding for any caller that
@@ -648,7 +648,7 @@ func checkBundleRemovable(ctx context.Context, entry FileEntry) error {
 // remove entries from it.
 func checkDeletable(path string, info fs.FileInfo, isDir bool) error {
 	if info != nil {
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && uint32(st.Flags)&bsdFlagsUndeletable != 0 {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Flags&bsdFlagsUndeletable != 0 {
 			return &fs.PathError{Op: "remove", Path: path, Err: syscall.EPERM}
 		}
 	}

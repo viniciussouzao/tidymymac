@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/x/ansi"
+
 	"github.com/viniciussouzao/tidymymac/internal/cleaner"
 )
 

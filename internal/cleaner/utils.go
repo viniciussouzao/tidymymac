@@ -103,7 +103,7 @@ func (e *PartialSizeError) Error() string {
 // getPathSizeBestEffort measures path like getPathSize, but does not throw
 // away the total du still prints when part of the tree is unreadable: that
 // case returns the partial size together with a *PartialSizeError. Any other
-// failure -- du not producing a total at all, a cancelled context -- is a
+// failure -- du not producing a total at all, a canceled context -- is a
 // plain error with a zero size.
 func getPathSizeBestEffort(ctx context.Context, path string) (int64, error) {
 	if ctx.Err() != nil {

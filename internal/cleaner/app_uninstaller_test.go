@@ -823,7 +823,7 @@ func TestCleanRefusesBundleWithImmutableFileWithoutPartialRemoval(t *testing.T) 
 // mirroring a real app's code signature) rather than on the bundle's own
 // parent directory, as the sibling test above does. The failing path *inside*
 // the returned error is the nested file, not BundlePath -- describeRemovalError
-// must still recognise this as the bundle-removal case (it matches on
+// must still recognize this as the bundle-removal case (it matches on
 // entry.Path, the top-level Scan entry for the whole bundle, not on which
 // path os.RemoveAll happened to name in its error) and produce the same
 // actionable PermissionFixError rather than a bare "permission denied".

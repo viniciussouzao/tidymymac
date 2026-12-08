@@ -12,9 +12,9 @@ import (
 // Every case here drives the real pipeline end to end -- Scan() walks a fake
 // $HOME built in t.TempDir(), and the verdicts are read back through the real
 // ExplainCandidate() -- rather than calling scoreCandidate directly. The point
-// is to pin the *observable* behaviour a caller (CLI filter, review screen)
+// is to pin the *observable* behavior a caller (CLI filter, review screen)
 // sees, so that loosening a weight, a threshold or a discovery heuristic breaks
-// a test instead of silently pre-selecting a neighbour app's data for deletion.
+// a test instead of silently pre-selecting a neighbor app's data for deletion.
 
 // scanVerdicts runs the real Scan and returns, for every produced entry, the
 // verdict the real ExplainCandidate reports for it. Any entry Scan produced but
@@ -86,7 +86,7 @@ func assertVerdict(t *testing.T, verdicts map[string]Confidence, path, wantSourc
 	}
 }
 
-// assertNotACandidate proves a path belonging to a neighbouring application was
+// assertNotACandidate proves a path belonging to a neighboring application was
 // never picked up at all -- the strongest possible outcome, stricter than
 // "picked up but not Safe".
 func assertNotACandidate(t *testing.T, verdicts map[string]Confidence, path string) {
@@ -109,7 +109,7 @@ func assertNeverSafe(t *testing.T, verdicts map[string]Confidence, path string) 
 		t.Fatalf("no candidate for %q; Scan produced %v", path, sortedPaths(verdicts))
 	}
 	if confidence.IsSafe() {
-		t.Errorf("%q was scored Safe (score %d, reasons %+v); a neighbouring app's data must never be auto-selected",
+		t.Errorf("%q was scored Safe (score %d, reasons %+v); a neighboring app's data must never be auto-selected",
 			path, confidence.Score, confidence.Reasons)
 	}
 }
@@ -164,7 +164,7 @@ func TestRegression_SimilarAppNames_NeverSafe(t *testing.T) {
 		assertNeverSafe(t, verdicts, ownNamed)
 	})
 
-	t.Run("similar-named neighbour is not claimed at all", func(t *testing.T) {
+	t.Run("similar-named neighbor is not claimed at all", func(t *testing.T) {
 		for _, path := range []string{neighbourSupport, neighbourCache, neighbourPrefs, neighbourHelper} {
 			assertNotACandidate(t, verdicts, path)
 		}
@@ -374,8 +374,8 @@ func TestRegression_SharedGroupContainer_AlwaysCaution(t *testing.T) {
 	})
 
 	t.Run("Clean refuses shared entries even in a dry run", func(t *testing.T) {
-		// Defence in depth: the Caution verdict is advice callers are expected
-		// to honour, but Clean must refuse regardless. dryRun keeps the whole
+		// Defense in depth: the Caution verdict is advice callers are expected
+		// to honor, but Clean must refuse regardless. dryRun keeps the whole
 		// call side-effect free; the assertions below prove nothing moved.
 		entries := []FileEntry{
 			{Path: groupPrefix, IsDir: true, Size: 4096, Category: CategoryAppUninstall},

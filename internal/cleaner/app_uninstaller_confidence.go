@@ -26,7 +26,7 @@ const (
 //     name collision with an unrelated, precious directory is entirely
 //     plausible -- ~/Library/Application Support/Steam is the game library,
 //     not a leftover -- so a name-of-directory match alone must never
-//     authorise a permanent delete without the user seeing it. It still
+//     authorize a permanent delete without the user seeing it. It still
 //     outranks a bundle-id prefix: an exact path match is stronger evidence,
 //     just not conclusive.
 //   - bundle_id_prefix is an identifier that extends the target's own

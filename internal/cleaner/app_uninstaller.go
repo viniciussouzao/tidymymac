@@ -2,11 +2,15 @@ package cleaner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/viniciussouzao/tidymymac/internal/safety"
@@ -54,8 +58,9 @@ type AppTarget struct {
 //
 // Known limitation: the bundle is removed with the current process's own
 // privileges. A bundle in /Applications owned by root cannot be removed that
-// way; the failure is reported as an error on that one entry and the leftovers
-// are still cleaned. See describeRemovalError and RequiresSudo.
+// way; the failure is reported as an error on that one entry, and the
+// leftovers are then preserved rather than resetting an app that stays
+// installed. See Clean, describeRemovalError and RequiresSudo.
 type AppUninstaller struct {
 	target          AppTarget
 	homeDir         string
@@ -65,6 +70,11 @@ type AppUninstaller struct {
 	// identifier. Such installations share the same Library leftovers, so
 	// those leftovers must remain while either copy exists.
 	installedAppsFinder func(context.Context) ([]AppTarget, error)
+	// bundleNamesReader returns the names an Info.plist gives the app besides
+	// its file name (CFBundleName, CFBundleDisplayName, CFBundleExecutable).
+	// nil means "match by file name only"; NewAppUninstaller wires the real
+	// reader, and tests leave it nil unless they exercise it.
+	bundleNamesReader func(ctx context.Context, infoPlistPath string) []string
 
 	// confidenceMu guards confidenceIndex. Scan publishes a whole new map while
 	// a review screen may be calling ExplainCandidate concurrently, so the field
@@ -92,12 +102,30 @@ func NewAppUninstaller(target AppTarget) *AppUninstaller {
 		target:          target,
 		homeDir:         home,
 		bundleIDReader:  readAppBundleID,
-		pathSizeFetcher: getPathSize,
+		pathSizeFetcher: getPathSizeBestEffort,
 		installedAppsFinder: func(ctx context.Context) ([]AppTarget, error) {
 			return DiscoverInstalledApps(ctx, nil, nil)
 		},
-		processChecker: safety.NewProcessChecker(),
+		bundleNamesReader: readBundleNames,
+		processChecker:    safety.NewProcessChecker(),
 	}
+}
+
+// readBundleNames reads the display-related names from an Info.plist through
+// plutil, which handles both XML and binary plists. A key that is missing or
+// unreadable is simply not returned.
+func readBundleNames(ctx context.Context, infoPlistPath string) []string {
+	var names []string
+	for _, key := range []string{"CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"} {
+		out, err := exec.CommandContext(ctx, "plutil", "-extract", key, "raw", "-o", "-", infoPlistPath).Output()
+		if err != nil {
+			continue
+		}
+		if name := strings.TrimSpace(string(out)); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // SetProcessChecker overrides the running-process guard. It exists so callers
@@ -179,9 +207,19 @@ func (c *AppUninstaller) RevalidateEntrySize(ctx context.Context, entry FileEntr
 	if entry.IsDir {
 		fetcher := c.pathSizeFetcher
 		if fetcher == nil {
-			fetcher = getPathSize
+			fetcher = getPathSizeBestEffort
 		}
-		return fetcher(ctx, entry.Path)
+		size, err := fetcher(ctx, entry.Path)
+		// A partly readable directory was offered at Scan with that same
+		// partial size (and a warning saying so). Re-measuring it yields the
+		// same kind of lower bound, which is exactly what this guard compares
+		// against -- failing here instead would abort the whole uninstall over
+		// an entry the user already chose knowing that.
+		var partial *PartialSizeError
+		if errors.As(err, &partial) {
+			return partial.Size, nil
+		}
+		return size, err
 	}
 
 	info, err := os.Lstat(entry.Path)
@@ -196,7 +234,7 @@ func (c *AppUninstaller) setDefaults() {
 		c.bundleIDReader = readAppBundleID
 	}
 	if c.pathSizeFetcher == nil {
-		c.pathSizeFetcher = getPathSize
+		c.pathSizeFetcher = getPathSizeBestEffort
 	}
 	if c.installedAppsFinder == nil {
 		c.installedAppsFinder = func(ctx context.Context) ([]AppTarget, error) {
@@ -251,20 +289,21 @@ func (c *AppUninstaller) Scan(ctx context.Context, progress func(ScanProgress)) 
 	}
 
 	if c.homeDir != "" && (c.target.BundleID != "" || c.target.Name != "") {
-		otherCopy, err := c.hasOtherInstalledCopy(ctx)
+		otherApps, err := c.otherInstalledApps(ctx)
 		switch {
 		case err != nil:
 			// Discovery can be incomplete (for example, a protected subtree
 			// under /Applications). Keep the chosen bundle in the plan but
 			// fail closed for its potentially shared leftovers.
 			result.Errors = append(result.Errors, fmt.Errorf("leftovers for %s were excluded because another installation could not be ruled out: %w", c.targetLabel(), err))
-		case otherCopy:
+		case c.sharesBundleIDWith(otherApps):
 			// A user may deliberately uninstall one of two copies with the same
 			// bundle ID. Its bundle is safe to remove, but its Library entries
 			// belong to the remaining copy as well and must not be offered.
 			result.Errors = append(result.Errors, fmt.Errorf("leftovers for %s were excluded because another installation with the same bundle identifier remains", c.targetLabel()))
 		default:
-			leftovers, err := c.findLeftoverCandidates(ctx)
+			leftovers, warnings, err := c.findLeftoverCandidates(ctx, otherApps)
+			result.Errors = append(result.Errors, warnings...)
 			if err != nil {
 				return result, err
 			}
@@ -298,28 +337,51 @@ func (c *AppUninstaller) Scan(ctx context.Context, progress func(ScanProgress)) 
 	return result, nil
 }
 
-// hasOtherInstalledCopy reports whether an installation other than target uses
-// the same bundle ID. It is intentionally checked during Scan, immediately
-// before Library leftovers would be proposed for deletion.
-func (c *AppUninstaller) hasOtherInstalledCopy(ctx context.Context) (bool, error) {
+// otherInstalledApps lists every installed application except the target
+// itself. Discovery runs only for a fully resolved target (bundle id and bundle
+// path), the only kind for which "the target" can be told apart from "another
+// app"; otherwise it returns nil.
+//
+// It is intentionally consulted during Scan, immediately before Library
+// leftovers are proposed for deletion, and again in Clean.
+func (c *AppUninstaller) otherInstalledApps(ctx context.Context) ([]AppTarget, error) {
 	if strings.TrimSpace(c.target.BundleID) == "" || strings.TrimSpace(c.target.BundlePath) == "" {
-		return false, nil
+		return nil, nil
 	}
 	c.setDefaults()
 	apps, err := c.installedAppsFinder(ctx)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	targetPath := filepath.Clean(c.target.BundlePath)
+	others := make([]AppTarget, 0, len(apps))
 	for _, app := range apps {
-		if !strings.EqualFold(app.BundleID, c.target.BundleID) {
+		if strings.EqualFold(filepath.Clean(app.BundlePath), targetPath) {
 			continue
 		}
-		if !strings.EqualFold(filepath.Clean(app.BundlePath), targetPath) {
-			return true, nil
+		others = append(others, app)
+	}
+	return others, nil
+}
+
+// sharesBundleIDWith reports whether any of apps uses the target's bundle id.
+func (c *AppUninstaller) sharesBundleIDWith(apps []AppTarget) bool {
+	for _, app := range apps {
+		if strings.EqualFold(app.BundleID, c.target.BundleID) {
+			return true
 		}
 	}
-	return false, nil
+	return false
+}
+
+// hasOtherInstalledCopy reports whether an installation other than target uses
+// the same bundle ID.
+func (c *AppUninstaller) hasOtherInstalledCopy(ctx context.Context) (bool, error) {
+	others, err := c.otherInstalledApps(ctx)
+	if err != nil {
+		return false, err
+	}
+	return c.sharesBundleIDWith(others), nil
 }
 
 // Clean removes the selected entries. Errors on individual entries are
@@ -389,11 +451,68 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 		}
 	}
 
-	for i, entry := range entries {
+	// The bundle is reported unconditionally: it is processed out of order, so
+	// the index-based throttle below could otherwise skip it, or skip the final
+	// update when it happens to be the last entry.
+	reportProgress := func(i int, entry FileEntry, force bool) {
+		if progress != nil && (force || i%10 == 0 || i == len(entries)-1) {
+			progress(CleanProgress{
+				Category:     CategoryAppUninstall,
+				FilesDeleted: result.FilesDeleted,
+				FilesTotal:   len(entries),
+				BytesDeleted: result.BytesFreed,
+				BytesTotal:   total,
+				CurrentFile:  entry.Path,
+			})
+		}
+	}
+
+	// The .app bundle goes first, and its outcome gates everything else.
+	// Wiping the preferences, caches and web storage of an application that is
+	// still installed does not uninstall it -- it resets it, silently throwing
+	// away the user's settings and sign-ins. So when the bundle was selected
+	// but cannot be removed (root-owned App Store bundle, macOS App Management
+	// protection, an immutable file inside), the leftovers are preserved and
+	// each one says why.
+	//
+	// A bundle the user deliberately deselected is a different story: cleaning
+	// only the leftovers of an app that stays installed is then an explicit
+	// choice, and is honored.
+	bundleIdx := c.bundleEntryIndex(entries)
+	var bundleBlocked error
+	if bundleIdx >= 0 {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if leftoversBlocked != nil && filepath.Clean(entry.Path) != filepath.Clean(c.target.BundlePath) {
+		entry := entries[bundleIdx]
+		// The preflight is read-only, so it runs in a dry run as well: the
+		// preview must not promise a removal the real run will refuse.
+		err := checkBundleRemovable(ctx, entry)
+		if err == nil && !dryRun {
+			err = removeEntry(entry)
+		}
+		if err != nil {
+			result.Errors = append(result.Errors, c.describeRemovalError(entry, err))
+			bundleBlocked = fmt.Errorf("%s could not be removed, so its support files were kept to avoid resetting an app that is still installed", c.targetLabel())
+		} else {
+			result.FilesDeleted++
+			result.BytesFreed += entry.Size
+			reportProgress(bundleIdx, entry, true)
+		}
+	}
+
+	for i, entry := range entries {
+		if i == bundleIdx {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if bundleBlocked != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("preserving %s: %w", entry.Path, bundleBlocked))
+			continue
+		}
+		if leftoversBlocked != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("preserving %s: %w", entry.Path, leftoversBlocked))
 			continue
 		}
@@ -418,13 +537,7 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 		}
 
 		if !dryRun {
-			var err error
-			if entry.IsDir {
-				err = os.RemoveAll(entry.Path)
-			} else {
-				err = os.Remove(entry.Path)
-			}
-			if err != nil && !os.IsNotExist(err) {
+			if err := removeEntry(entry); err != nil {
 				result.Errors = append(result.Errors, c.describeRemovalError(entry, err))
 				continue
 			}
@@ -432,32 +545,130 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 
 		result.FilesDeleted++
 		result.BytesFreed += entry.Size
-
-		if progress != nil && (i%10 == 0 || i == len(entries)-1) {
-			progress(CleanProgress{
-				Category:     CategoryAppUninstall,
-				FilesDeleted: result.FilesDeleted,
-				FilesTotal:   len(entries),
-				BytesDeleted: result.BytesFreed,
-				BytesTotal:   total,
-				CurrentFile:  entry.Path,
-			})
-		}
+		reportProgress(i, entry, false)
 	}
 
 	result.Duration = time.Since(start)
 	return result, nil
 }
 
+// bundleEntryIndex returns the index of the target's own .app bundle among
+// entries, or -1 when the caller did not select it.
+func (c *AppUninstaller) bundleEntryIndex(entries []FileEntry) int {
+	if strings.TrimSpace(c.target.BundlePath) == "" {
+		return -1
+	}
+	bundle := filepath.Clean(c.target.BundlePath)
+	for i, entry := range entries {
+		if filepath.Clean(entry.Path) == bundle {
+			return i
+		}
+	}
+	return -1
+}
+
+// removeEntry deletes one entry. An entry that is already gone counts as
+// removed: the goal state is reached either way.
+func removeEntry(entry FileEntry) error {
+	var err error
+	if entry.IsDir {
+		err = os.RemoveAll(entry.Path)
+	} else {
+		err = os.Remove(entry.Path)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// File flags (chflags(2)) that make an entry undeletable regardless of its
+// permission bits: user/system immutable and append-only, and SIP's
+// "restricted". Spelled out because package syscall does not export them.
+const (
+	bsdFlagUserImmutable   = 0x00000002 // UF_IMMUTABLE
+	bsdFlagUserAppend      = 0x00000004 // UF_APPEND
+	bsdFlagSystemImmutable = 0x00020000 // SF_IMMUTABLE
+	bsdFlagSystemAppend    = 0x00040000 // SF_APPEND
+	bsdFlagRestricted      = 0x00080000 // SF_RESTRICTED
+	bsdFlagsUndeletable    = bsdFlagUserImmutable | bsdFlagUserAppend | bsdFlagSystemImmutable | bsdFlagSystemAppend | bsdFlagRestricted
+)
+
+// checkBundleRemovable verifies, without modifying anything, that this process
+// can remove the whole bundle -- before the first file is unlinked.
+//
+// os.RemoveAll is not atomic and keeps going after a failure, so a bundle
+// that is only *partly* removable (a user-owned .app with a root-owned helper
+// inside, a single immutable file) would otherwise be left half-deleted: still
+// in /Applications, no longer launchable. Unlinking an entry needs write
+// permission on the directory that holds it, so it is enough to check the
+// bundle's parent and every directory inside it, plus the flags of every
+// entry.
+//
+// This cannot see macOS's App Management privacy protection (TCC), which is
+// not expressed in permission bits. It does not need to: that protection
+// covers the bundle as a whole, so it refuses the very first unlink and
+// os.RemoveAll fails without having deleted anything.
+func checkBundleRemovable(ctx context.Context, entry FileEntry) error {
+	info, err := os.Lstat(entry.Path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err := checkDeletable(filepath.Dir(entry.Path), info, true); err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+
+	return filepath.WalkDir(entry.Path, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			// An unreadable directory cannot be emptied either.
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if path == entry.Path {
+			return checkDeletable(path, nil, true)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return checkDeletable(path, info, d.IsDir())
+	})
+}
+
+// checkDeletable reports a permission error for path when its flags forbid
+// removal (info, if given) or, for a directory, when this process may not
+// remove entries from it.
+func checkDeletable(path string, info fs.FileInfo, isDir bool) error {
+	if info != nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && uint32(st.Flags)&bsdFlagsUndeletable != 0 {
+			return &fs.PathError{Op: "remove", Path: path, Err: syscall.EPERM}
+		}
+	}
+	if isDir {
+		const wOK = 0x2 // W_OK
+		if err := syscall.Access(path, wOK); err != nil {
+			return &fs.PathError{Op: "remove", Path: path, Err: err}
+		}
+	}
+	return nil
+}
+
 // describeRemovalError wraps a failed removal with context. The one case worth
 // spelling out is a permission failure on the .app bundle itself: an
 // application under /Applications frequently belongs to root, and this cleaner
 // deliberately does not elevate (see RequiresSudo). The user gets a message
-// they can act on instead of a bare EACCES, and -- because this is an error and
-// not a Skipped result -- the leftovers in ~/Library are still removed. Skipped
-// means "nothing was touched at all", which is reserved for the running-app and
-// unverifiable-target refusals; conflating the two would hide the fact that the
-// rest of the batch did go through.
+// they can act on instead of a bare EACCES. It stays an error rather than a
+// Skipped result (Clean preserves the leftovers and reports each one): Skipped
+// is reserved for the running-app and unverifiable-target refusals, decided
+// before anything is looked at.
 //
 // The comparison goes through filepath.Clean, matching every other
 // entry.Path/BundlePath comparison in this file (see Scan and Clean above):

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -42,17 +43,11 @@ func validMinConfidence(value string) bool {
 // only ever call it with a Confidence that came back with ok == true from
 // ExplainCandidate -- see filterEntriesByConfidence, the only caller. Given
 // that guarantee, Band is always one of the three real constants here (never
-// the zero value), so the equality checks below are a closed, exhaustive
-// whitelist rather than an open-ended default-allow.
+// the zero value), and cleaner.Confidence.Meets -- shared with the TUI's
+// pre-selection -- is a closed, exhaustive whitelist rather than an
+// open-ended default-allow.
 func passesMinConfidence(conf cleaner.Confidence, minConfidence string) bool {
-	switch minConfidence {
-	case "review":
-		return conf.IsSafe() || conf.Band == cleaner.ConfidenceReview
-	case "caution":
-		return conf.IsSafe() || conf.Band == cleaner.ConfidenceReview || conf.Band == cleaner.ConfidenceCaution
-	default: // "safe", and any unvalidated value -- fail closed to the strictest tier
-		return conf.IsSafe()
-	}
+	return conf.Meets(cleaner.ConfidenceBand(minConfidence))
 }
 
 // filterEntriesByConfidence keeps only the entries that both have a recorded
@@ -321,9 +316,18 @@ func resolveUninstallTarget(apps []cleaner.AppTarget, query string) (cleaner.App
 		return cleaner.AppTarget{}, fmt.Errorf("no application specified")
 	}
 
+	// A path is compared in its cleaned, absolute form, so what a shell
+	// completes ("/Applications/Foo.app/") or a relative "./Foo.app" from
+	// inside /Applications names the same bundle as the discovered path.
+	pathQuery := query
+	if strings.ContainsRune(query, filepath.Separator) || strings.HasSuffix(strings.ToLower(strings.TrimRight(query, "/")), ".app") {
+		if abs, err := filepath.Abs(query); err == nil {
+			pathQuery = abs
+		}
+	}
 	var pathMatches []cleaner.AppTarget
 	for _, app := range apps {
-		if strings.EqualFold(app.BundlePath, query) {
+		if strings.EqualFold(filepath.Clean(app.BundlePath), pathQuery) {
 			pathMatches = append(pathMatches, app)
 		}
 	}

@@ -1,6 +1,7 @@
 package cleaner
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
@@ -199,9 +200,11 @@ func TestRegression_SimilarAppNames_NeverSafe(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Scenario 2: same vendor, different applications.
 //
-// "com.acme.editor" and "com.acme.editor.beta" share a vendor prefix and
-// nothing else. The vendor heuristic is worth 80, which clears Review but not
-// Safe -- a human must confirm before a sibling product's data is removed.
+// "com.acme.editor" and "com.acme.launcher" share a vendor prefix and nothing
+// else, so the launcher's data is never offered. "com.acme.editor.beta"
+// extends the target's own identifier: while Acme Editor Beta is not
+// installed it is plausibly the target's (Review, never Safe); once it is
+// installed, it belongs to that app and is not offered at all.
 // ---------------------------------------------------------------------------
 
 func TestRegression_SameVendorDifferentApp_ReviewNotSafe(t *testing.T) {
@@ -214,10 +217,11 @@ func TestRegression_SameVendorDifferentApp_ReviewNotSafe(t *testing.T) {
 	own := createDir(t, library, "Application Support", "com.acme.editor")
 	ownPrefs := createSparseFile(t, filepath.Join(library, "Preferences"), "com.acme.editor.plist", 64)
 
-	// Same vendor, different product. Circumstantial evidence only.
+	// Extends the target's identifier: circumstantial evidence only.
 	siblingSupport := createDir(t, library, "Application Support", "com.acme.editor.beta")
-	siblingCache := createDir(t, library, "Caches", "com.acme.launcher")
 	siblingPrefs := createSparseFile(t, filepath.Join(library, "Preferences"), "com.acme.editor.beta.plist", 64)
+	// Same vendor, different product: no evidence at all.
+	siblingCache := createDir(t, library, "Caches", "com.acme.launcher")
 	siblingAgent := createSparseFile(t, filepath.Join(library, "LaunchAgents"), "com.acme.notes.plist", 64)
 
 	// A different vendor with a confusingly similar product name: no match.
@@ -236,28 +240,40 @@ func TestRegression_SameVendorDifferentApp_ReviewNotSafe(t *testing.T) {
 		assertVerdict(t, verdicts, ownPrefs, matchSourceExactBundleID, weightExactBundleID, ConfidenceSafe)
 	})
 
-	t.Run("vendor sibling is Review, never Safe", func(t *testing.T) {
-		siblings := []struct {
-			name string
-			path string
-		}{
-			{"support dir of a sibling product", siblingSupport},
-			{"cache dir of a sibling product", siblingCache},
-			{"preferences plist of a sibling product", siblingPrefs},
-			{"launch agent of a sibling product", siblingAgent},
+	t.Run("an identifier extending the target's is Review, never Safe", func(t *testing.T) {
+		for _, path := range []string{siblingSupport, siblingPrefs} {
+			assertVerdict(t, verdicts, path, matchSourceBundleIDPrefix, weightBundleIDPrefix, ConfidenceReview)
+			assertNeverSafe(t, verdicts, path)
 		}
-		for _, tc := range siblings {
-			t.Run(tc.name, func(t *testing.T) {
-				assertVerdict(t, verdicts, tc.path, matchSourceVendorIdentifier, weightVendorIdentifier, ConfidenceReview)
-				assertNeverSafe(t, verdicts, tc.path)
-			})
+		// Pins the gap between the prefix weight and the Safe bar.
+		if weightBundleIDPrefix >= confidenceSafeThreshold {
+			t.Errorf("bundle-id prefix evidence (%d) now reaches the Safe threshold (%d)",
+				weightBundleIDPrefix, confidenceSafeThreshold)
 		}
-		// Pins the gap between the vendor weight and the Safe bar. If these
-		// ever meet, every sibling product becomes auto-deletable.
-		if weightVendorIdentifier >= confidenceSafeThreshold {
-			t.Errorf("vendor evidence (%d) now reaches the Safe threshold (%d); sibling apps would be auto-selected",
-				weightVendorIdentifier, confidenceSafeThreshold)
+	})
+
+	t.Run("a vendor-only sibling is not claimed at all", func(t *testing.T) {
+		assertNotACandidate(t, verdicts, siblingCache)
+		assertNotACandidate(t, verdicts, siblingAgent)
+	})
+
+	t.Run("an installed sibling keeps its data", func(t *testing.T) {
+		betaBundle := createTestApp(t, apps, "Acme Editor Beta.app", "com.acme.editor.beta")
+		withBeta := newTestUninstaller(home, AppTarget{
+			BundlePath: bundle,
+			BundleID:   "com.acme.editor",
+			Name:       "Acme Editor",
+		})
+		withBeta.installedAppsFinder = func(context.Context) ([]AppTarget, error) {
+			return []AppTarget{
+				{BundlePath: bundle, BundleID: "com.acme.editor", Name: "Acme Editor"},
+				{BundlePath: betaBundle, BundleID: "com.acme.editor.beta", Name: "Acme Editor Beta"},
+			}, nil
 		}
+		betaVerdicts := scanVerdicts(t, withBeta)
+		assertNotACandidate(t, betaVerdicts, siblingSupport)
+		assertNotACandidate(t, betaVerdicts, siblingPrefs)
+		assertVerdict(t, betaVerdicts, own, matchSourceExactBundleID, weightExactBundleID, ConfidenceSafe)
 	})
 
 	t.Run("a different vendor is not claimed at all", func(t *testing.T) {
@@ -299,7 +315,8 @@ func TestRegression_SharedGroupContainer_AlwaysCaution(t *testing.T) {
 		t.Fatalf("fixture invalid: Acme Notes.app must not exist, stat err = %v", err)
 	}
 
-	groupVendor := createDir(t, library, "Group Containers", "group.com.acme.suite")
+	groupPrefix := createDir(t, library, "Group Containers", "group.com.acme.editor.shared")
+	vendorGroup := createDir(t, library, "Group Containers", "group.com.acme.suite")
 	groupExact := createDir(t, library, "Group Containers", "group.com.acme.editor")
 	groupNamed := createDir(t, library, "Group Containers", "Acme Editor")
 	unrelatedGroup := createDir(t, library, "Group Containers", "group.com.rival.suite")
@@ -319,10 +336,10 @@ func TestRegression_SharedGroupContainer_AlwaysCaution(t *testing.T) {
 		wantScore  int
 	}{
 		{
-			name:       "vendor-level group container",
-			path:       groupVendor,
-			wantSource: matchSourceVendorIdentifier,
-			wantScore:  weightVendorIdentifier,
+			name:       "group container extending the target's bundle id",
+			path:       groupPrefix,
+			wantSource: matchSourceBundleIDPrefix,
+			wantScore:  weightBundleIDPrefix,
 		},
 		{
 			// Perfect evidence, and still Caution: Shared overrides the score.
@@ -352,12 +369,16 @@ func TestRegression_SharedGroupContainer_AlwaysCaution(t *testing.T) {
 		assertNotACandidate(t, verdicts, unrelatedGroup)
 	})
 
+	t.Run("a vendor-level group container is not claimed", func(t *testing.T) {
+		assertNotACandidate(t, verdicts, vendorGroup)
+	})
+
 	t.Run("Clean refuses shared entries even in a dry run", func(t *testing.T) {
 		// Defence in depth: the Caution verdict is advice callers are expected
 		// to honour, but Clean must refuse regardless. dryRun keeps the whole
 		// call side-effect free; the assertions below prove nothing moved.
 		entries := []FileEntry{
-			{Path: groupVendor, IsDir: true, Size: 4096, Category: CategoryAppUninstall},
+			{Path: groupPrefix, IsDir: true, Size: 4096, Category: CategoryAppUninstall},
 			{Path: groupExact, IsDir: true, Size: 4096, Category: CategoryAppUninstall},
 		}
 
@@ -372,7 +393,7 @@ func TestRegression_SharedGroupContainer_AlwaysCaution(t *testing.T) {
 			t.Errorf("Clean() returned %d errors, want one refusal per shared entry (%d): %v",
 				len(result.Errors), len(entries), result.Errors)
 		}
-		for _, path := range []string{groupVendor, groupExact, groupNamed, unrelatedGroup, bundle} {
+		for _, path := range []string{groupPrefix, groupExact, groupNamed, unrelatedGroup, bundle} {
 			if _, statErr := os.Stat(path); statErr != nil {
 				t.Errorf("a dry run touched %q: %v", path, statErr)
 			}

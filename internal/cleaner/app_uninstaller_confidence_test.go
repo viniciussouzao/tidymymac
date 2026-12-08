@@ -30,7 +30,7 @@ func TestEvidenceSourceBandMatrix(t *testing.T) {
 		// threshold so a collision (~/Library/Application Support/Steam, a
 		// whole game library) is always shown to the user first.
 		{matchSourceKnownAppPath, 85, ConfidenceReview},
-		{matchSourceVendorIdentifier, 80, ConfidenceReview},
+		{matchSourceBundleIDPrefix, 80, ConfidenceReview},
 		{matchSourceNameHeuristic, 60, ConfidenceCaution},
 		{"something_nobody_defined", 0, ConfidenceCaution},
 	}
@@ -94,7 +94,7 @@ func TestSharedAlwaysCaution(t *testing.T) {
 	sources := []string{
 		matchSourceExactBundleID,
 		matchSourceKnownAppPath,
-		matchSourceVendorIdentifier,
+		matchSourceBundleIDPrefix,
 		matchSourceNameHeuristic,
 	}
 
@@ -280,7 +280,7 @@ func TestScoreCandidateTakesStrongestReason(t *testing.T) {
 	reasons := []MatchReason{
 		newMatchReason(matchSourceNameHeuristic),
 		newMatchReason(matchSourceExactBundleID),
-		newMatchReason(matchSourceVendorIdentifier),
+		newMatchReason(matchSourceBundleIDPrefix),
 	}
 
 	got := scoreCandidate(reasons, confidenceFlags{})
@@ -327,7 +327,7 @@ func TestScanPopulatesConfidenceIndex(t *testing.T) {
 
 	exact := createDir(t, library, "Application Support", "com.acme.editor")
 	knownPath := createDir(t, library, "Application Support", "Acme Editor")
-	vendor := createDir(t, library, "Caches", "com.acme.launcher")
+	prefix := createDir(t, library, "Caches", "com.acme.editor.ShipIt")
 	nameOnly := createDir(t, library, "Logs", "acmeeditor")
 	sharedGroup := createDir(t, library, "Group Containers", "group.com.acme.editor")
 
@@ -349,7 +349,7 @@ func TestScanPopulatesConfidenceIndex(t *testing.T) {
 	}{
 		exact:       {ConfidenceSafe, matchSourceExactBundleID, false},
 		knownPath:   {ConfidenceReview, matchSourceKnownAppPath, false},
-		vendor:      {ConfidenceReview, matchSourceVendorIdentifier, false},
+		prefix:      {ConfidenceReview, matchSourceBundleIDPrefix, false},
 		nameOnly:    {ConfidenceCaution, matchSourceNameHeuristic, false},
 		sharedGroup: {ConfidenceCaution, matchSourceExactBundleID, true},
 	}

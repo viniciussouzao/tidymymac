@@ -141,6 +141,12 @@ type App struct {
 	// screenDashboard this flow never initializes.
 	uninstallFlow bool
 
+	// uninstallMinConfidence is the --min-confidence the user passed to
+	// `tidymymac uninstall`. It decides which entries the review screen
+	// pre-selects (see ReviewModel.ApplyMinConfidence); the user can still
+	// toggle any entry by hand. Only meaningful when uninstallFlow is true.
+	uninstallMinConfidence cleaner.ConfidenceBand
+
 	// Smart Uninstall replaces its single cleaner whenever the user chooses a
 	// different app. Keep the child context and a monotonic generation so a
 	// result from an abandoned selection cannot finish the new scan.
@@ -269,7 +275,7 @@ func NewApp(parent context.Context, execute bool, cfg *config.Config) App {
 //
 // parent must be cmd.Context(), not context.Background(), for the same
 // reason documented on NewApp.
-func NewUninstallApp(parent context.Context, execute bool, cfg *config.Config, target *cleaner.AppTarget) App {
+func NewUninstallApp(parent context.Context, execute bool, cfg *config.Config, target *cleaner.AppTarget, minConfidence cleaner.ConfidenceBand) App {
 	s := spinner.New()
 	s.Spinner = spinner.Dot
 
@@ -278,17 +284,18 @@ func NewUninstallApp(parent context.Context, execute bool, cfg *config.Config, t
 	apps, _ := cleaner.DiscoverInstalledApps(ctx, nil, nil)
 
 	a := App{
-		currentScreen: screenAppPicker,
-		executeMode:   execute,
-		appPickerScr:  screens.NewAppPicker(apps),
-		uninstallFlow: true,
-		registry:      cleaner.NewRegistry(),
-		scanResults:   make(map[cleaner.Category]*cleaner.ScanResult),
-		spinner:       s,
-		isElevated:    os.Geteuid() == 0,
-		ctx:           ctx,
-		cancel:        cancel,
-		cfg:           cfg,
+		currentScreen:          screenAppPicker,
+		executeMode:            execute,
+		appPickerScr:           screens.NewAppPicker(apps),
+		uninstallFlow:          true,
+		uninstallMinConfidence: minConfidence,
+		registry:               cleaner.NewRegistry(),
+		scanResults:            make(map[cleaner.Category]*cleaner.ScanResult),
+		spinner:                s,
+		isElevated:             os.Geteuid() == 0,
+		ctx:                    ctx,
+		cancel:                 cancel,
+		cfg:                    cfg,
 	}
 
 	if target != nil {
@@ -1052,7 +1059,7 @@ func (a App) updateScanning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			if !a.reviewBuilt {
 				results := a.scanningScr.Results()
-				a.reviewScr = screens.NewReview(results, a.executeMode, a.registry, a.isElevated)
+				a.reviewScr = a.newReviewScreen(results)
 				a.reviewScanResults = results
 				a.reviewBuilt = true
 				// A fresh review session: any breakdown captured by a
@@ -1422,7 +1429,7 @@ func (a App) handleRevalidateComplete(msg revalidateCompleteMsg) (tea.Model, tea
 		// revalidated plan can never silently discard that choice.
 		authenticateSudo := a.reviewScr.AuthenticateSudo
 		delta := msg.delta
-		a.reviewScr = screens.NewReview(a.reviewScanResults, a.executeMode, a.registry, a.isElevated)
+		a.reviewScr = a.newReviewScreen(a.reviewScanResults)
 		a.reviewScr.SetSize(a.width, a.height)
 		a.reviewScr.AuthenticateSudo = authenticateSudo
 		// Kept even when nothing survived (TotalFiles == 0 below), so
@@ -1531,6 +1538,7 @@ func (a App) updateCleaning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if key.Matches(msg, keys.Confirm) {
 			results := a.cleaningScr.Results()
 			a.summaryScr = screens.NewSummary(results, !a.executeMode, a.reviewBreakdown)
+			a.summaryScr.ExecuteHint = a.executeHint()
 			a.summaryScr.SetSize(a.width, a.height)
 			a.currentScreen = screenSummary
 			return a, nil
@@ -1699,7 +1707,7 @@ func (a App) View() string {
 
 	var banner string
 	if !a.executeMode {
-		banner = styles.DryRunBanner.Render("DRY RUN MODE - No files will be deleted. Run 'tidymymac execute' to clean.") + "\n"
+		banner = styles.DryRunBanner.Render("DRY RUN MODE - No files will be deleted. "+a.executeHint()) + "\n"
 		if a.currentScreen == screenAppPicker && a.appPickerScr.Height > 0 && a.appPickerScr.Height <= 14 {
 			banner = "DRY RUN · no files will be deleted\n"
 		}
@@ -1806,4 +1814,25 @@ func buildTUIRunRecord(results []*cleaner.CleanResult, ranAt time.Time, duration
 		})
 	}
 	return history.NewRunRecord(ranAt, durationMs, categories)
+}
+
+// newReviewScreen builds the review screen for results. In the Smart
+// Uninstall flow the default selection follows --min-confidence instead of
+// the Safe-only default every other caller gets.
+func (a App) newReviewScreen(results map[cleaner.Category]*cleaner.ScanResult) screens.ReviewModel {
+	review := screens.NewReview(results, a.executeMode, a.registry, a.isElevated)
+	if a.uninstallFlow {
+		review = review.ApplyMinConfidence(a.uninstallMinConfidence)
+	}
+	return review
+}
+
+// executeHint tells a dry-run user how to get the real deletion from the
+// command they actually ran: `tidymymac execute` opens the cleanup dashboard,
+// which is not where a Smart Uninstall lives.
+func (a App) executeHint() string {
+	if a.uninstallFlow {
+		return "Re-run 'tidymymac uninstall' with --execute to remove it."
+	}
+	return "Run 'tidymymac execute' to clean."
 }

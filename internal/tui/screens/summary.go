@@ -46,6 +46,11 @@ type SummaryModel struct {
 	// writes to disk on its own.
 	SavedScriptPath string
 	SaveScriptErr   error
+
+	// ExecuteHint, when set, replaces the default dry-run footer's
+	// "tidymymac execute" advice -- the Smart Uninstall flow is re-run with
+	// --execute instead.
+	ExecuteHint string
 }
 
 // NewSummary creates a summary from clean results.
@@ -170,7 +175,7 @@ func (m SummaryModel) View() string {
 		if bd, ok := m.Breakdown[r.Category]; ok && (bd.ExcludedByUser > 0 || bd.Protected > 0) {
 			var parts []string
 			if bd.ExcludedByUser > 0 {
-				parts = append(parts, fmt.Sprintf("%d excluded", bd.ExcludedByUser))
+				parts = append(parts, fmt.Sprintf("%d not selected", bd.ExcludedByUser))
 			}
 			if bd.Protected > 0 {
 				parts = append(parts, fmt.Sprintf("%d protected", bd.Protected))
@@ -240,7 +245,11 @@ func (m SummaryModel) View() string {
 
 	if m.DryRun {
 		b.WriteString("\n")
-		b.WriteString(styles.Warning.Render("  Run 'tidymymac execute' to actually delete these files."))
+		hint := m.ExecuteHint
+		if hint == "" {
+			hint = "Run 'tidymymac execute' to actually delete these files."
+		}
+		b.WriteString(styles.Warning.Render("  " + hint))
 		b.WriteString("\n")
 	}
 

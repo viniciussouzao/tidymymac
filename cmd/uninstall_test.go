@@ -189,10 +189,10 @@ func TestResolveUninstallTarget(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // Regression: uninstalling "Foo" at the default --min-confidence=safe must
-// never remove "Foo Helper"'s leftovers, even though they share a vendor
-// prefix (com.acme) that a name/vendor heuristic alone would otherwise treat
-// as related. That relationship is real evidence (matchSourceVendorIdentifier,
-// weight 80) but it only clears ConfidenceReview, not ConfidenceSafe -- see
+// never remove "Foo Helper"'s leftovers, even though its identifier
+// (com.acme.foo.helper) extends the target's. That relationship is real
+// evidence (matchSourceBundleIDPrefix, weight 80) but it only clears
+// ConfidenceReview, not ConfidenceSafe -- see
 // internal/cleaner/app_uninstaller_confidence.go.
 // ---------------------------------------------------------------------------
 
@@ -203,7 +203,7 @@ type fooFixture struct {
 	explainer  uninstallRunningChecker
 	bundlePath string // Foo.app itself -- an exact-identity Safe candidate
 	prefsPath  string // Foo's own Preferences plist -- exact_bundle_id, Safe
-	helperPath string // "Foo Helper"'s Application Support dir -- vendor_identifier, Review only
+	helperPath string // "Foo Helper"'s Application Support dir -- bundle_id_prefix, Review only
 }
 
 // setupFooFixture builds Foo.app, one of its own leftovers, and one leftover
@@ -229,9 +229,9 @@ func setupFooFixture(t *testing.T) fooFixture {
 	mustWriteFile(t, prefsPath, "prefs")
 
 	// "Foo Helper" (com.acme.foo.helper) is a distinct application that is
-	// NOT being uninstalled here. Its own Application Support directory only
-	// shares a vendor prefix with the target ("com.acme"), which is exactly
-	// the vendor_identifier heuristic -- Review, never Safe.
+	// NOT being uninstalled here. Its own Application Support directory
+	// extends the target's identifier ("com.acme.foo."), which is exactly the
+	// bundle_id_prefix heuristic -- Review, never Safe.
 	helperPath := filepath.Join(library, "Application Support", "com.acme.foo.helper")
 	mustMkdirAll(t, helperPath)
 	mustWriteFile(t, filepath.Join(helperPath, "state.db"), "helper state")
@@ -947,5 +947,28 @@ func TestRunUninstallNonInteractive_TargetRunningCheckFails_WarnsNotFatal(t *tes
 	}
 	if !strings.Contains(rawErr, "could not determine") {
 		t.Errorf("stderr = %q, want a warning about the failed check", rawErr)
+	}
+}
+
+// A shell-completed path ends in "/", and a relative one depends on the
+// working directory; both must name the discovered bundle.
+func TestResolveUninstallTargetNormalizesPaths(t *testing.T) {
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "Foo.app")
+	apps := []cleaner.AppTarget{{BundlePath: bundle, BundleID: "com.acme.foo", Name: "Foo"}}
+
+	for _, query := range []string{bundle + "/", bundle + "//", filepath.Join(dir, ".", "Foo.app")} {
+		got, err := resolveUninstallTarget(apps, query)
+		if err != nil || got.BundlePath != bundle {
+			t.Errorf("resolveUninstallTarget(%q) = %+v, %v; want %s", query, got, err, bundle)
+		}
+	}
+
+	t.Chdir(dir)
+	for _, query := range []string{"./Foo.app", "Foo.app/"} {
+		got, err := resolveUninstallTarget(apps, query)
+		if err != nil || got.BundlePath != bundle {
+			t.Errorf("resolveUninstallTarget(%q) from %s = %+v, %v; want %s", query, dir, got, err, bundle)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -142,13 +143,18 @@ func TestFindLeftoverCandidatesMatchReasons(t *testing.T) {
 
 	exact := createDir(t, library, "Application Support", "com.acme.editor")
 	knownPath := createDir(t, library, "Application Support", "Acme Editor")
-	vendor := createDir(t, library, "Caches", "com.acme.launcher")
+	prefix := createDir(t, library, "Caches", "com.acme.editor.ShipIt")
 	nameOnly := createDir(t, library, "Logs", "acmeeditor")
 	prefs := createSparseFile(t, filepath.Join(library, "Preferences"), "com.acme.editor.plist", 128)
 	agent := createSparseFile(t, filepath.Join(library, "LaunchAgents"), "com.acme.editor.plist", 64)
-	group := createDir(t, library, "Group Containers", "group.com.acme.suite")
+	group := createDir(t, library, "Group Containers", "group.com.acme.editor.shared")
 
 	unrelatedVendor := createDir(t, library, "Caches", "com.other.editor")
+	// Same vendor, different product: a shared vendor prefix is not evidence.
+	sameVendor := createDir(t, library, "Caches", "com.acme.launcher")
+	sameVendorGroup := createDir(t, library, "Group Containers", "group.com.acme.suite")
+	// Shares the target id as a plain string prefix but not as a dotted one.
+	longerID := createDir(t, library, "Caches", "com.acme.editorpro")
 	unrelatedName := createDir(t, library, "Caches", "Spotify")
 	notAPlist := createSparseFile(t, filepath.Join(library, "Preferences"), "com.acme.editor.lockfile", 32)
 
@@ -158,7 +164,7 @@ func TestFindLeftoverCandidatesMatchReasons(t *testing.T) {
 		Name:       "Acme Editor",
 	})
 
-	candidates, err := c.findLeftoverCandidates(t.Context())
+	candidates, _, err := c.findLeftoverCandidates(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("findLeftoverCandidates() error: %v", err)
 	}
@@ -166,11 +172,11 @@ func TestFindLeftoverCandidatesMatchReasons(t *testing.T) {
 	wantReason := map[string]string{
 		exact:     matchSourceExactBundleID,
 		knownPath: matchSourceKnownAppPath,
-		vendor:    matchSourceVendorIdentifier,
+		prefix:    matchSourceBundleIDPrefix,
 		nameOnly:  matchSourceNameHeuristic,
 		prefs:     matchSourceExactBundleID,
 		agent:     matchSourceExactBundleID,
-		group:     matchSourceVendorIdentifier,
+		group:     matchSourceBundleIDPrefix,
 	}
 	for path, want := range wantReason {
 		got := candidateByPath(t, candidates, path)
@@ -189,7 +195,7 @@ func TestFindLeftoverCandidatesMatchReasons(t *testing.T) {
 	for _, candidate := range candidates {
 		found[candidate.entry.Path] = true
 	}
-	for _, path := range []string{unrelatedVendor, unrelatedName, notAPlist} {
+	for _, path := range []string{unrelatedVendor, unrelatedName, notAPlist, sameVendor, sameVendorGroup, longerID} {
 		if found[path] {
 			t.Errorf("did not expect candidate %q", path)
 		}
@@ -200,13 +206,13 @@ func TestFindLeftoverCandidatesGroupContainersAlwaysShared(t *testing.T) {
 	home := t.TempDir()
 	library := filepath.Join(home, "Library")
 
-	group := createDir(t, library, "Group Containers", "group.com.acme.suite")
+	group := createDir(t, library, "Group Containers", "group.com.acme.editor.shared")
 	exactGroup := createDir(t, library, "Group Containers", "group.com.acme.editor")
 	nonShared := createDir(t, library, "Caches", "com.acme.editor")
 
 	c := newTestUninstaller(home, AppTarget{BundleID: "com.acme.editor", Name: "Acme Editor"})
 
-	candidates, err := c.findLeftoverCandidates(t.Context())
+	candidates, _, err := c.findLeftoverCandidates(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("findLeftoverCandidates() error: %v", err)
 	}
@@ -225,25 +231,25 @@ func TestFindLeftoverCandidatesGroupContainersAlwaysShared(t *testing.T) {
 	}
 }
 
-func TestFindLeftoverCandidatesSameVendorDifferentAppIsNotExact(t *testing.T) {
+func TestFindLeftoverCandidatesSameVendorDifferentAppIsNotACandidate(t *testing.T) {
 	home := t.TempDir()
 	library := filepath.Join(home, "Library")
 
 	launcher := createDir(t, library, "Application Support", "com.acme.launcher")
+	launcherPrefs := createSparseFile(t, filepath.Join(library, "Preferences"), "com.acme.launcher.plist", 64)
 
 	c := newTestUninstaller(home, AppTarget{BundleID: "com.acme.editor", Name: "Acme Editor"})
 
-	candidates, err := c.findLeftoverCandidates(t.Context())
+	candidates, _, err := c.findLeftoverCandidates(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("findLeftoverCandidates() error: %v", err)
 	}
 
-	got := candidateByPath(t, candidates, launcher)
-	if got.reason.Source == matchSourceExactBundleID {
-		t.Fatalf("leftover of a sibling app must never match %q", matchSourceExactBundleID)
-	}
-	if got.reason.Source != matchSourceVendorIdentifier {
-		t.Errorf("reason = %q, want %q", got.reason.Source, matchSourceVendorIdentifier)
+	for _, candidate := range candidates {
+		if candidate.entry.Path == launcher || candidate.entry.Path == launcherPrefs {
+			t.Fatalf("a sibling product sharing only the vendor prefix was offered: %q (%s)",
+				candidate.entry.Path, candidate.reason.Source)
+		}
 	}
 }
 
@@ -258,7 +264,7 @@ func TestFindLeftoverCandidatesIgnoresInstalledBundle(t *testing.T) {
 		Name:       "Acme Editor",
 	})
 
-	candidates, err := c.findLeftoverCandidates(t.Context())
+	candidates, _, err := c.findLeftoverCandidates(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("findLeftoverCandidates() error: %v", err)
 	}
@@ -437,26 +443,6 @@ func TestDiscoverInstalledAppsMissingRoot(t *testing.T) {
 	}
 	if len(apps) != 0 {
 		t.Errorf("expected no apps, got %v", apps)
-	}
-}
-
-func TestBundleVendor(t *testing.T) {
-	tests := []struct {
-		in   string
-		want string
-	}{
-		{"com.vendor.foo.helper", "com.vendor"},
-		{"com.vendor.foo", "com.vendor"},
-		{"com.vendor", "com.vendor"},
-		{"com", ""},
-		{"", ""},
-		{"com..foo", ""},
-	}
-
-	for _, tt := range tests {
-		if got := bundleVendor(tt.in); got != tt.want {
-			t.Errorf("bundleVendor(%q) = %q, want %q", tt.in, got, tt.want)
-		}
 	}
 }
 
@@ -659,76 +645,175 @@ func TestCleanRemovesAppBundleWhenWritable(t *testing.T) {
 
 // A bundle the current user cannot remove (the /Applications-owned-by-root
 // case, simulated with a read-only parent directory) is reported as a per-entry
-// error with an actionable message. It must not abort the batch and must not
-// set Skipped: the leftovers in ~/Library are still cleaned, and "skipped"
-// means "nothing was touched at all", which is reserved for the running-app
-// refusal.
-func TestCleanReportsPermissionErrorForAppBundleWithoutBlockingLeftovers(t *testing.T) {
+// error with an actionable message, and the leftovers are preserved: wiping the
+// settings of an app that stays installed resets it rather than uninstalling
+// it. It is still not a Skipped result -- "skipped" is reserved for the
+// running-app refusal -- and every preserved leftover carries its own reason.
+func TestCleanPreservesLeftoversWhenAppBundleCannotBeRemoved(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: no path is unwritable")
 	}
 
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dryRun=%v", dryRun), func(t *testing.T) {
+			home := t.TempDir()
+			appRoot := filepath.Join(home, "Applications")
+			bundle := createTestApp(t, appRoot, "Acme Editor.app", "com.acme.editor")
+			leftover := createDir(t, filepath.Join(home, "Library"), "Application Support", "com.acme.editor")
+			prefs := createSparseFile(t, filepath.Join(home, "Library", "Preferences"), "com.acme.editor.plist", 64)
+
+			c := newTestUninstaller(home, AppTarget{
+				BundlePath: bundle,
+				BundleID:   "com.acme.editor",
+				Name:       "Acme Editor",
+			})
+			c.SetProcessChecker(&fakeProcessChecker{running: false})
+
+			scanned, err := c.Scan(t.Context(), nil)
+			if err != nil {
+				t.Fatalf("Scan() error: %v", err)
+			}
+			if len(scanned.Entries) != 3 {
+				t.Fatalf("expected bundle + 2 leftovers, got %v", scanned.Entries)
+			}
+			// Put the bundle last: it must be handled first regardless of order.
+			entries := append(scanned.Entries[1:], scanned.Entries[0])
+
+			// Removing a directory entry needs write permission on its *parent*,
+			// so locking appRoot is what makes the bundle unremovable. Restored
+			// on cleanup so t.TempDir() can clean itself up.
+			if err := os.Chmod(appRoot, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(appRoot, 0o755) })
+
+			result, err := c.Clean(t.Context(), entries, dryRun, nil)
+			if err != nil {
+				t.Fatalf("Clean() error: %v", err)
+			}
+
+			if result.Skipped {
+				t.Errorf("Skipped = true (%q); a permission failure is not a skip", result.SkipReason)
+			}
+			if result.FilesDeleted != 0 || result.BytesFreed != 0 {
+				t.Errorf("FilesDeleted = %d, BytesFreed = %d, want nothing reported as removed",
+					result.FilesDeleted, result.BytesFreed)
+			}
+			if len(result.Errors) != 3 {
+				t.Fatalf("Errors = %v, want the bundle failure plus one per preserved leftover", result.Errors)
+			}
+
+			var fixErr *PermissionFixError
+			if !errors.As(result.Errors[0], &fixErr) {
+				t.Fatalf("first error = %q, want a *PermissionFixError for the bundle", result.Errors[0])
+			}
+			if fixErr.Path != bundle {
+				t.Errorf("PermissionFixError.Path = %q, want %q", fixErr.Path, bundle)
+			}
+			if want := "sudo rm -rf " + shellQuote(bundle); fixErr.Command != want {
+				t.Errorf("Command = %q, want %q", fixErr.Command, want)
+			}
+			for _, e := range result.Errors[1:] {
+				if !strings.Contains(e.Error(), "preserving") || !strings.Contains(e.Error(), "still installed") {
+					t.Errorf("leftover error = %q, want it to say the file was preserved and why", e)
+				}
+			}
+
+			for _, path := range []string{bundle, leftover, prefs} {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("%q must still be on disk: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+// When the user deliberately deselected the bundle, cleaning only the leftovers
+// of an app that stays installed is an explicit choice and is honored.
+func TestCleanRemovesLeftoversWhenBundleNotSelected(t *testing.T) {
 	home := t.TempDir()
-	appRoot := filepath.Join(home, "Applications")
-	bundle := createTestApp(t, appRoot, "Acme Editor.app", "com.acme.editor")
+	bundle := createTestApp(t, filepath.Join(home, "Applications"), "Acme Editor.app", "com.acme.editor")
 	leftover := createDir(t, filepath.Join(home, "Library"), "Application Support", "com.acme.editor")
 
-	c := newTestUninstaller(home, AppTarget{
-		BundlePath: bundle,
-		BundleID:   "com.acme.editor",
-		Name:       "Acme Editor",
-	})
+	c := newTestUninstaller(home, AppTarget{BundlePath: bundle, BundleID: "com.acme.editor", Name: "Acme Editor"})
 	c.SetProcessChecker(&fakeProcessChecker{running: false})
 
 	scanned, err := c.Scan(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("Scan() error: %v", err)
 	}
+	var leftovers []FileEntry
+	for _, e := range scanned.Entries {
+		if e.Path != bundle {
+			leftovers = append(leftovers, e)
+		}
+	}
 
-	// Removing a directory entry needs write permission on its *parent*, so
-	// locking appRoot is what makes the bundle unremovable. Restored on cleanup
-	// so t.TempDir() can clean itself up.
-	if err := os.Chmod(appRoot, 0o555); err != nil {
+	result, err := c.Clean(t.Context(), leftovers, false, nil)
+	if err != nil {
+		t.Fatalf("Clean() error: %v", err)
+	}
+	if len(result.Errors) != 0 {
+		t.Fatalf("Errors = %v, want none", result.Errors)
+	}
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Errorf("leftover should have been removed (stat err = %v)", err)
+	}
+	if _, err := os.Stat(bundle); err != nil {
+		t.Errorf("an unselected bundle must be left alone: %v", err)
+	}
+}
+
+// An immutable file inside the bundle (chflags uchg) cannot be unlinked whatever
+// the permission bits say. The preflight must catch it before os.RemoveAll
+// starts, so nothing in the bundle is touched and the leftovers are preserved.
+func TestCleanRefusesBundleWithImmutableFileWithoutPartialRemoval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root")
+	}
+
+	home := t.TempDir()
+	bundle := createTestApp(t, filepath.Join(home, "Applications"), "Acme Editor.app", "com.acme.editor")
+	leftover := createDir(t, filepath.Join(home, "Library"), "Application Support", "com.acme.editor")
+	binary := filepath.Join(bundle, "Contents", "MacOS", "Acme Editor")
+	if err := os.MkdirAll(filepath.Dir(binary), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(appRoot, 0o755) })
+	if err := os.WriteFile(binary, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	locked := filepath.Join(bundle, "Contents", "Resources", "locked.dat")
+	if err := os.MkdirAll(filepath.Dir(locked), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(locked, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Chflags(locked, bsdFlagUserImmutable); err != nil {
+		t.Skipf("chflags not supported here: %v", err)
+	}
+	t.Cleanup(func() { _ = syscall.Chflags(locked, 0) })
 
+	c := newTestUninstaller(home, AppTarget{BundlePath: bundle, BundleID: "com.acme.editor", Name: "Acme Editor"})
+	c.SetProcessChecker(&fakeProcessChecker{running: false})
+
+	scanned, err := c.Scan(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("Scan() error: %v", err)
+	}
 	result, err := c.Clean(t.Context(), scanned.Entries, false, nil)
 	if err != nil {
 		t.Fatalf("Clean() error: %v", err)
 	}
 
-	if result.Skipped {
-		t.Errorf("Skipped = true (%q); a permission failure is not a skip", result.SkipReason)
-	}
-	if len(result.Errors) != 1 {
-		t.Fatalf("Errors = %v, want exactly one (the bundle)", result.Errors)
-	}
-	message := result.Errors[0].Error()
-	for _, want := range []string{"elevated permissions", bundle} {
-		if !strings.Contains(message, want) {
-			t.Errorf("error = %q, want it to mention %q", message, want)
-		}
-	}
-
 	var fixErr *PermissionFixError
-	if !errors.As(result.Errors[0], &fixErr) {
-		t.Fatalf("errors.As(*PermissionFixError) = false, want the error to carry a fix command")
+	if len(result.Errors) == 0 || !errors.As(result.Errors[0], &fixErr) {
+		t.Fatalf("Errors = %v, want a *PermissionFixError for the bundle first", result.Errors)
 	}
-	wantCommand := "sudo rm -rf " + shellQuote(bundle)
-	if fixErr.Command != wantCommand {
-		t.Errorf("Command = %q, want %q", fixErr.Command, wantCommand)
-	}
-
-	if _, err := os.Stat(bundle); err != nil {
-		t.Errorf("the bundle should still be on disk: %v", err)
-	}
-	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
-		t.Errorf("the leftover should have been removed despite the bundle failure (stat err = %v)", err)
-	}
-	if result.FilesDeleted != len(scanned.Entries)-1 {
-		t.Errorf("FilesDeleted = %d, want %d: one failure never aborts the batch",
-			result.FilesDeleted, len(scanned.Entries)-1)
+	for _, path := range []string{binary, locked, filepath.Join(bundle, "Contents", "Info.plist"), leftover} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%q was removed; the bundle must be left intact and the leftovers preserved: %v", path, err)
+		}
 	}
 }
 
@@ -786,6 +871,11 @@ func TestCleanReportsPermissionErrorForNestedBundleFileWithoutBlockingLeftovers(
 
 	if len(result.Errors) != 1 {
 		t.Fatalf("Errors = %v, want exactly one (the bundle)", result.Errors)
+	}
+	// The preflight refuses before os.RemoveAll starts, so the bundle is not
+	// left half-deleted: everything outside _CodeSignature is still there.
+	if _, err := os.Stat(filepath.Join(bundle, "Contents", "Info.plist")); err != nil {
+		t.Errorf("Info.plist was removed although the bundle could not be removed as a whole: %v", err)
 	}
 
 	var fixErr *PermissionFixError
@@ -897,4 +987,313 @@ func entryPaths(entries []FileEntry) []string {
 		paths = append(paths, entry.Path)
 	}
 	return paths
+}
+
+// Real-world shapes found on a developer Mac: Ollama ("com.electron.ollama")
+// next to Docker Desktop's "com.electron.dockerdesktop.plist"; VS Code
+// ("com.microsoft.VSCode") next to Windows App's container; two installed apps
+// both named "Steam". None of the other app's data may be offered.
+func TestFindLeftoverCandidatesNeverClaimsAnotherInstalledApp(t *testing.T) {
+	home := t.TempDir()
+	library := filepath.Join(home, "Library")
+
+	own := createSparseFile(t, filepath.Join(library, "Preferences"), "com.electron.ollama.plist", 64)
+	// Vendors are not consistent about case; APFS does not care.
+	ownOddCase := createDir(t, library, "Caches", "COM.Electron.Ollama")
+	ownHelper := createDir(t, library, "Caches", "com.electron.ollama.ShipIt")
+	docker := createSparseFile(t, filepath.Join(library, "Preferences"), "com.electron.dockerdesktop.plist", 64)
+	// Another installed app whose id extends the target's.
+	pluginApp := createDir(t, library, "Application Support", "com.electron.ollama.studio")
+	pluginAppHelper := createDir(t, library, "Caches", "com.electron.ollama.studio.helper")
+	// A directory named after both the target and another installed app.
+	sharedName := createDir(t, library, "Application Support", "Ollama")
+
+	target := AppTarget{BundlePath: "/Applications/Ollama.app", BundleID: "com.electron.ollama", Name: "Ollama"}
+	c := newTestUninstaller(home, target)
+	others := []AppTarget{
+		{BundlePath: "/Applications/Docker.app", BundleID: "com.electron.dockerdesktop", Name: "Docker"},
+		{BundlePath: "/Applications/Ollama Studio.app", BundleID: "com.electron.ollama.studio", Name: "Ollama Studio"},
+		{BundlePath: "/Users/x/Applications/Ollama.app", BundleID: "dev.wrapper.ollama", Name: "Ollama"},
+	}
+
+	candidates, _, err := c.findLeftoverCandidates(t.Context(), others)
+	if err != nil {
+		t.Fatalf("findLeftoverCandidates() error: %v", err)
+	}
+
+	want := map[string]string{
+		own:        matchSourceExactBundleID,
+		ownOddCase: matchSourceExactBundleID,
+		ownHelper:  matchSourceBundleIDPrefix,
+	}
+	for path, source := range want {
+		if got := candidateByPath(t, candidates, path); got.reason.Source != source {
+			t.Errorf("candidate %q reason = %q, want %q", path, got.reason.Source, source)
+		}
+	}
+	for _, candidate := range candidates {
+		switch candidate.entry.Path {
+		case docker, pluginApp, pluginAppHelper, sharedName:
+			t.Errorf("another installed app's data was offered: %q (%s)", candidate.entry.Path, candidate.reason.Source)
+		}
+	}
+}
+
+// du exits non-zero as soon as any part of the tree is unreadable, while still
+// printing a total for the rest. That is what macOS privacy protection does to
+// another app's ~/Library/Containers/<id>/Data, simulated here with chmod 000.
+func TestGetPathSizeBestEffortKeepsPartialTotal(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: nothing is unreadable")
+	}
+
+	root := t.TempDir()
+	createAllocatedFile(t, root, "readable.bin", 64*1024)
+	locked := createDir(t, root, "Data")
+	createAllocatedFile(t, locked, "hidden.bin", 64*1024)
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	if _, err := getPathSize(t.Context(), root); err == nil {
+		t.Fatal("fixture invalid: getPathSize should fail on a partly unreadable tree")
+	}
+
+	size, err := getPathSizeBestEffort(t.Context(), root)
+	var partial *PartialSizeError
+	if !errors.As(err, &partial) {
+		t.Fatalf("err = %v, want *PartialSizeError", err)
+	}
+	if size <= 0 || partial.Size != size {
+		t.Errorf("size = %d, partial.Size = %d, want the same positive lower bound", size, partial.Size)
+	}
+	if partial.Path != root || !strings.Contains(partial.Reason, "Data") {
+		t.Errorf("partial = %+v, want the path and du's complaint about Data", partial)
+	}
+
+	fullSize, err := getPathSizeBestEffort(t.Context(), filepath.Join(root, "readable.bin"))
+	if err != nil || fullSize <= 0 {
+		t.Errorf("readable path: size = %d, err = %v, want a size and no error", fullSize, err)
+	}
+	if _, err := getPathSizeBestEffort(t.Context(), filepath.Join(root, "missing")); err == nil || errors.As(err, &partial) {
+		t.Errorf("missing path: err = %v, want a plain error (no total at all)", err)
+	}
+}
+
+// A leftover that can only be partly measured is offered with its partial
+// size and a warning; one that cannot be measured at all is left out, also
+// with a warning. Neither disappears silently.
+func TestScanWarnsInsteadOfSilentlyDroppingUnmeasurableLeftovers(t *testing.T) {
+	home := t.TempDir()
+	library := filepath.Join(home, "Library")
+	partlyReadable := createDir(t, library, "Containers", "com.acme.editor")
+	unmeasurable := createDir(t, library, "Application Support", "com.acme.editor")
+	fine := createDir(t, library, "Caches", "com.acme.editor")
+
+	bundle := createTestApp(t, filepath.Join(home, "Applications"), "Acme Editor.app", "com.acme.editor")
+	c := newTestUninstaller(home, AppTarget{BundlePath: bundle, BundleID: "com.acme.editor", Name: "Acme Editor"})
+	c.pathSizeFetcher = func(_ context.Context, path string) (int64, error) {
+		switch path {
+		case partlyReadable:
+			return 44 * 1024, &PartialSizeError{Path: path, Size: 44 * 1024, Reason: "du: Data: Operation not permitted"}
+		case unmeasurable:
+			return 0, errors.New("du: boom")
+		default:
+			return 4096, nil
+		}
+	}
+
+	result, err := c.Scan(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("Scan() error: %v", err)
+	}
+
+	sizes := map[string]int64{}
+	for _, e := range result.Entries {
+		sizes[e.Path] = e.Size
+	}
+	if got, ok := sizes[partlyReadable]; !ok || got != 44*1024 {
+		t.Errorf("partly readable leftover: offered = %v, size = %d, want offered with its partial size", ok, got)
+	}
+	if _, ok := sizes[unmeasurable]; ok {
+		t.Errorf("unmeasurable leftover %q was offered", unmeasurable)
+	}
+	if _, ok := sizes[fine]; !ok {
+		t.Errorf("measurable leftover %q missing", fine)
+	}
+
+	var warnings []string
+	for _, e := range result.Errors {
+		warnings = append(warnings, e.Error())
+	}
+	joined := strings.Join(warnings, "\n")
+	for _, want := range []string{partlyReadable, "lower bound", "Full Disk Access", unmeasurable, "left out"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("scan warnings %q do not mention %q", warnings, want)
+		}
+	}
+	if len(warnings) != 2 {
+		t.Errorf("got %d warnings, want exactly one per affected leftover: %q", len(warnings), warnings)
+	}
+
+	// The confirm-time size guard must accept the same lower bound rather than
+	// aborting the whole uninstall over an entry the user already chose.
+	got, err := c.RevalidateEntrySize(t.Context(), FileEntry{Path: partlyReadable, IsDir: true})
+	if err != nil || got != 44*1024 {
+		t.Errorf("RevalidateEntrySize() = (%d, %v), want (%d, nil)", got, err, 44*1024)
+	}
+}
+
+// The bundle itself keeps the partial measurement too instead of falling back
+// to the directory's tiny Lstat size.
+func TestAppBundleCandidateUsesPartialSize(t *testing.T) {
+	bundle := createTestApp(t, t.TempDir(), "Acme Editor.app", "com.acme.editor")
+	fetcher := func(_ context.Context, path string) (int64, error) {
+		return 123 << 20, &PartialSizeError{Path: path, Size: 123 << 20}
+	}
+	got, ok := appBundleCandidate(t.Context(), AppTarget{BundlePath: bundle}, fetcher)
+	if !ok {
+		t.Fatal("bundle candidate missing")
+	}
+	if got.entry.Size != 123<<20 {
+		t.Errorf("size = %d, want the partial measurement %d", got.entry.Size, 123<<20)
+	}
+}
+
+// Visual Studio Code.app calls itself "Code" (CFBundleName) and keeps its
+// user data in "Application Support/Code" -- found on a real macOS 15 VM,
+// where uninstalling it left that 21 MB folder behind.
+func TestFindLeftoverCandidatesMatchesBundleAltNames(t *testing.T) {
+	home := t.TempDir()
+	library := filepath.Join(home, "Library")
+	support := createDir(t, library, "Application Support", "Code")
+	logs := createDir(t, library, "Logs", "Code")
+	// Alt names are only evidence in name-keyed roots.
+	containers := createDir(t, library, "Containers", "Code")
+	// Generic executable names are never evidence.
+	generic := createDir(t, library, "Application Support", "Electron")
+	// Another installed app with that very name owns the folder instead.
+	otherOwned := createDir(t, library, "Caches", "Cursor")
+
+	c := newTestUninstaller(home, AppTarget{
+		BundlePath: "/Applications/Visual Studio Code.app",
+		BundleID:   "com.microsoft.VSCode",
+		Name:       "Visual Studio Code",
+	})
+	var gotPlist string
+	c.bundleNamesReader = func(_ context.Context, path string) []string {
+		gotPlist = path
+		return []string{"Code", "Code", "Electron", "Visual Studio Code", "Cursor", "  "}
+	}
+	others := []AppTarget{{BundlePath: "/Applications/Cursor.app", BundleID: "com.todesktop.cursor", Name: "Cursor"}}
+
+	candidates, _, err := c.findLeftoverCandidates(t.Context(), others)
+	if err != nil {
+		t.Fatalf("findLeftoverCandidates() error: %v", err)
+	}
+	if want := "/Applications/Visual Studio Code.app/Contents/Info.plist"; gotPlist != want {
+		t.Errorf("bundleNamesReader got %q, want %q", gotPlist, want)
+	}
+	for _, path := range []string{support, logs} {
+		if got := candidateByPath(t, candidates, path); got.reason.Source != matchSourceKnownAppPath {
+			t.Errorf("candidate %q reason = %q, want %q", path, got.reason.Source, matchSourceKnownAppPath)
+		}
+	}
+	for _, path := range []string{containers, generic, otherOwned} {
+		for _, cand := range candidates {
+			if cand.entry.Path == path {
+				t.Errorf("did not expect candidate %q", path)
+			}
+		}
+	}
+}
+
+// Google Chrome keeps its profile in "Application Support/Google/Chrome" and
+// its cache in "Caches/Google/Chrome": one level below a vendor folder that
+// other Google products share.
+func TestFindLeftoverCandidatesMatchesAppFolderInsideVendorFolder(t *testing.T) {
+	home := t.TempDir()
+	library := filepath.Join(home, "Library")
+	profile := createDir(t, library, "Application Support", "Google", "Chrome")
+	cache := createDir(t, library, "Caches", "Google", "Chrome")
+	byID := createDir(t, library, "Logs", "Google", "com.google.Chrome")
+	sibling := createDir(t, library, "Application Support", "Google", "Chrome Canary")
+	otherProduct := createDir(t, library, "Application Support", "Google", "DriveFS")
+	vendorDir := filepath.Join(library, "Application Support", "Google")
+	// Identifier-keyed roots never nest by vendor.
+	notNestingRoot := createDir(t, library, "Containers", "Google", "Chrome")
+
+	c := newTestUninstaller(home, AppTarget{
+		BundlePath: "/Applications/Google Chrome.app",
+		BundleID:   "com.google.Chrome",
+		Name:       "Google Chrome",
+	})
+	c.bundleNamesReader = func(context.Context, string) []string {
+		return []string{"Chrome", "Google Chrome"}
+	}
+
+	candidates, _, err := c.findLeftoverCandidates(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("findLeftoverCandidates() error: %v", err)
+	}
+
+	want := map[string]string{
+		profile: matchSourceKnownAppPath,
+		cache:   matchSourceKnownAppPath,
+		byID:    matchSourceExactBundleID,
+	}
+	for path, source := range want {
+		got := candidateByPath(t, candidates, path)
+		if got.reason.Source != source {
+			t.Errorf("candidate %q reason = %q, want %q", path, got.reason.Source, source)
+		}
+		if conf := scoreCandidate([]MatchReason{got.reason}, confidenceFlags{}); path != byID && conf.IsSafe() {
+			t.Errorf("candidate %q scored Safe; a vendor-nested name match must need a human look", path)
+		}
+	}
+	for _, path := range []string{sibling, otherProduct, vendorDir, notNestingRoot} {
+		for _, cand := range candidates {
+			if cand.entry.Path == path {
+				t.Errorf("did not expect candidate %q", path)
+			}
+		}
+	}
+}
+
+func TestBundleIDVendor(t *testing.T) {
+	cases := map[string]string{
+		"com.google.Chrome":   "google",
+		"org.mozilla.firefox": "mozilla",
+		"com.apple.Safari":    "",
+		"com.single":          "",
+		"":                    "",
+		"com..broken":         "",
+	}
+	for id, want := range cases {
+		if got := bundleIDVendor(id); got != want {
+			t.Errorf("bundleIDVendor(%q) = %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestReadBundleNamesReadsInfoPlist(t *testing.T) {
+	dir := t.TempDir()
+	plist := filepath.Join(dir, "Info.plist")
+	content := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Code</string>
+<key>CFBundleExecutable</key><string>Electron</string>
+</dict></plist>`
+	if err := os.WriteFile(plist, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := readBundleNames(t.Context(), plist)
+	if strings.Join(got, ",") != "Code,Electron" {
+		t.Errorf("readBundleNames() = %v, want [Code Electron]", got)
+	}
+	if got := readBundleNames(t.Context(), filepath.Join(dir, "missing.plist")); len(got) != 0 {
+		t.Errorf("readBundleNames(missing) = %v, want none", got)
+	}
 }

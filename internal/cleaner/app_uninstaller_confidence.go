@@ -7,11 +7,11 @@ const (
 	// matchSourceAppBundleItself is the .app bundle of the resolved target
 	// itself, not a leftover. There is no heuristic involved: the path *is*
 	// the application the user asked to uninstall.
-	matchSourceAppBundleItself  = "app_bundle_itself"
-	matchSourceExactBundleID    = "exact_bundle_id"
-	matchSourceKnownAppPath     = "known_app_path"
-	matchSourceVendorIdentifier = "vendor_identifier"
-	matchSourceNameHeuristic    = "name_heuristic"
+	matchSourceAppBundleItself = "app_bundle_itself"
+	matchSourceExactBundleID   = "exact_bundle_id"
+	matchSourceKnownAppPath    = "known_app_path"
+	matchSourceBundleIDPrefix  = "bundle_id_prefix"
+	matchSourceNameHeuristic   = "name_heuristic"
 )
 
 // Evidence weights. Only the top two clear confidenceSafeThreshold, and both
@@ -27,18 +27,25 @@ const (
 //     plausible -- ~/Library/Application Support/Steam is the game library,
 //     not a leftover -- so a name-of-directory match alone must never
 //     authorise a permanent delete without the user seeing it. It still
-//     outranks a vendor prefix: an exact path match is stronger evidence,
+//     outranks a bundle-id prefix: an exact path match is stronger evidence,
 //     just not conclusive.
-//   - vendor_identifier is a prefix shared with sibling apps
-//     ("com.acme.editor" vs "com.acme.launcher").
+//   - bundle_id_prefix is an identifier that extends the target's own
+//     ("com.acme.editor.ShipIt", "com.acme.editor.helper"). It is usually a
+//     helper, updater or extension of the target, but it can also be a
+//     separate product that was uninstalled earlier ("com.acme.editor.beta"),
+//     so a human confirms it. A merely shared *vendor* prefix
+//     ("com.acme.launcher" for target "com.acme.editor") is not evidence at
+//     all and is never offered: it is how one vendor's other apps -- Docker
+//     Desktop's preferences for Ollama under "com.electron", Gemini's data
+//     for Chrome under "com.google" -- would end up in the plan.
 //   - name_heuristic (a normalized name match) is intentionally the weakest
 //     signal we have.
 const (
-	weightAppBundleItself  = 100
-	weightExactBundleID    = 100
-	weightKnownAppPath     = 85
-	weightVendorIdentifier = 80
-	weightNameHeuristic    = 60
+	weightAppBundleItself = 100
+	weightExactBundleID   = 100
+	weightKnownAppPath    = 85
+	weightBundleIDPrefix  = 80
+	weightNameHeuristic   = 60
 )
 
 // weightForMatchSource returns the score an evidence source is worth. An
@@ -52,8 +59,8 @@ func weightForMatchSource(source string) int {
 		return weightExactBundleID
 	case matchSourceKnownAppPath:
 		return weightKnownAppPath
-	case matchSourceVendorIdentifier:
-		return weightVendorIdentifier
+	case matchSourceBundleIDPrefix:
+		return weightBundleIDPrefix
 	case matchSourceNameHeuristic:
 		return weightNameHeuristic
 	default:

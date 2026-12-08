@@ -410,6 +410,26 @@ func (m ReviewModel) actionableTotals() (int64, int) {
 	return totalSize, totalFiles
 }
 
+// ApplyMinConfidence re-derives the default selection of every entry that has
+// a Smart Uninstall confidence verdict from the --min-confidence the user
+// asked for: an entry is pre-selected iff its verdict meets that bar
+// (cleaner.Confidence.Meets). Entries without a verdict, and every other
+// category, are left exactly as NewReview built them -- in particular an
+// unexplained uninstall entry stays unselected whatever the bar.
+func (m ReviewModel) ApplyMinConfidence(minimum cleaner.ConfidenceBand) ReviewModel {
+	for ci := range m.Categories {
+		// TopFiles is a prefix of AllFiles sharing its backing array, so
+		// updating AllFiles in place updates both views.
+		for fi := range m.Categories[ci].AllFiles {
+			f := &m.Categories[ci].AllFiles[fi]
+			if f.HasConfidence && !f.Protected {
+				f.Selected = f.Confidence.Meets(minimum)
+			}
+		}
+	}
+	return m
+}
+
 // excludedByUserCount reports how many non-protected entries across every
 // Selectable category the user has deselected for this run.
 func (m ReviewModel) excludedByUserCount() int {
@@ -1011,7 +1031,7 @@ func (m ReviewModel) View() string {
 		title = fmt.Sprintf("%s + %d unknown-size categor%s", title, m.UnknownCount, pluralSuffix(m.UnknownCount, "y", "ies"))
 	}
 	if excluded := m.excludedByUserCount(); excluded > 0 {
-		title = fmt.Sprintf("%s (%d excluded from this run)", title, excluded)
+		title = fmt.Sprintf("%s (%d not selected)", title, excluded)
 	}
 	b.WriteString(modeTag + " " + styles.Title.Render(title))
 

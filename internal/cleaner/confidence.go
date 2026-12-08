@@ -63,6 +63,22 @@ type confidenceFlags struct {
 // that is not explicitly ConfidenceSafe, the zero value included, is not safe.
 func (c Confidence) IsSafe() bool { return c.Band == ConfidenceSafe }
 
+// Meets reports whether this verdict clears a minimum band chosen by the user
+// (--min-confidence): Safe clears every bar, Review clears Review and Caution,
+// Caution clears only Caution. It is a closed whitelist, like IsSafe: the zero
+// value, and any unknown minimum, clear nothing but the Safe bar for a Safe
+// verdict.
+func (c Confidence) Meets(minimum ConfidenceBand) bool {
+	switch minimum {
+	case ConfidenceReview:
+		return c.IsSafe() || c.Band == ConfidenceReview
+	case ConfidenceCaution:
+		return c.IsSafe() || c.Band == ConfidenceReview || c.Band == ConfidenceCaution
+	default:
+		return c.IsSafe()
+	}
+}
+
 // NeedsReview reports whether a human must look at this verdict before it is
 // acted on. It is the complement of IsSafe, spelled out so callers do not have
 // to write the negation themselves and accidentally get the default wrong.

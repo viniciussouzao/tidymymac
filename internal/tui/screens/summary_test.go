@@ -286,7 +286,7 @@ func TestSummary_RendersExcludedAndProtectedBreakdown(t *testing.T) {
 	})
 
 	view := summary.View()
-	if !strings.Contains(view, "(2 excluded, 1 protected)") {
+	if !strings.Contains(view, "(2 not selected, 1 protected)") {
 		t.Errorf("View() missing the excluded/protected breakdown:\n%s", view)
 	}
 }

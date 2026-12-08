@@ -689,7 +689,7 @@ func TestExcludedByUserCount(t *testing.T) {
 	}
 
 	view := m.View()
-	if !strings.Contains(view, "1 excluded from this run") {
+	if !strings.Contains(view, "1 not selected") {
 		t.Errorf("View() title missing the excluded count:\n%s", view)
 	}
 }
@@ -1108,5 +1108,46 @@ func TestScrollDown_SkipsFilteredOutEntries(t *testing.T) {
 	m.ScrollDown()
 	if m.Cursor != before {
 		t.Error("ScrollDown() should not move past the only visible (matching) entry")
+	}
+}
+
+// TestReviewApplyMinConfidence pins that `tidymymac uninstall
+// --min-confidence X` pre-selects exactly the entries whose verdict meets X,
+// matching what the non-interactive --output json path would remove.
+func TestReviewApplyMinConfidence(t *testing.T) {
+	cases := map[cleaner.ConfidenceBand]map[string]bool{
+		cleaner.ConfidenceSafe:    {"/a/safe": true, "/a/review": false, "/a/caution": false},
+		cleaner.ConfidenceReview:  {"/a/safe": true, "/a/review": true, "/a/caution": false},
+		cleaner.ConfidenceCaution: {"/a/safe": true, "/a/review": true, "/a/caution": true},
+		"bogus":                   {"/a/safe": true, "/a/review": false, "/a/caution": false},
+	}
+	for minimum, want := range cases {
+		m := confidenceReview(t).ApplyMinConfidence(minimum)
+		for _, f := range m.Categories[0].AllFiles {
+			if f.Selected != want[f.Path] {
+				t.Errorf("min %q: entry %q Selected = %v, want %v", minimum, f.Path, f.Selected, want[f.Path])
+			}
+		}
+		for _, f := range m.Categories[0].TopFiles {
+			if f.Selected != want[f.Path] {
+				t.Errorf("min %q: TopFiles entry %q Selected = %v, want %v", minimum, f.Path, f.Selected, want[f.Path])
+			}
+		}
+	}
+}
+
+// An entry with no verdict stays unselected even at the loosest bar.
+func TestReviewApplyMinConfidenceLeavesUnexplainedEntriesUnselected(t *testing.T) {
+	registry := cleaner.NewRegistry()
+	registry.Register(confidenceExplainerMockCleaner{confidence: map[string]cleaner.Confidence{}})
+	results := map[cleaner.Category]*cleaner.ScanResult{
+		mockConfidenceCategory: {
+			Category: mockConfidenceCategory, TotalSize: 1, TotalFiles: 1,
+			Entries: []cleaner.FileEntry{{Path: "/a/unexplained", Size: 1}},
+		},
+	}
+	m := NewReview(results, false, registry, false).ApplyMinConfidence(cleaner.ConfidenceCaution)
+	if m.Categories[0].AllFiles[0].Selected {
+		t.Fatal("unexplained entry was pre-selected")
 	}
 }

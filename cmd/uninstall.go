@@ -101,7 +101,7 @@ $ tidymymac uninstall com.acme.foo --output json
 			if err != nil {
 				return err
 			}
-			p := tea.NewProgram(tui.NewUninstallApp(ctx, executeFlag, loadedConfig, target), tea.WithAltScreen())
+			p := tea.NewProgram(tui.NewUninstallApp(ctx, executeFlag, loadedConfig, target, cleaner.ConfidenceBand(minConfidence)), tea.WithAltScreen())
 			_, err = p.Run()
 			return err
 		}

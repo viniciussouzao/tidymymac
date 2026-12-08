@@ -93,7 +93,7 @@ func manyUninstallApps(n int) []cleaner.AppTarget {
 // point of the Smart Uninstall flow: `tidymymac uninstall` with no app
 // argument must land on screenAppPicker so the user can choose one.
 func TestNewUninstallApp_NoTarget_OpensAppPicker(t *testing.T) {
-	a := NewUninstallApp(context.Background(), false, &config.Config{}, nil)
+	a := NewUninstallApp(context.Background(), false, &config.Config{}, nil, cleaner.ConfidenceSafe)
 	defer a.cancel()
 
 	if a.currentScreen != screenAppPicker {
@@ -122,7 +122,7 @@ func TestNewUninstallApp_WithTarget_OpensScanningWithRegisteredCleaner(t *testin
 		Name:       "Foo",
 	}
 
-	a := NewUninstallApp(context.Background(), false, &config.Config{}, &target)
+	a := NewUninstallApp(context.Background(), false, &config.Config{}, &target, cleaner.ConfidenceSafe)
 	defer a.cancel()
 
 	if a.currentScreen != screenScanning {
@@ -170,7 +170,7 @@ func TestUpdateAppPicker_ConfirmStartsUninstallScan(t *testing.T) {
 		{BundlePath: "/Applications/Bar.app", BundleID: "com.acme.bar", Name: "Bar"},
 	}
 
-	a := NewUninstallApp(context.Background(), false, &config.Config{}, nil)
+	a := NewUninstallApp(context.Background(), false, &config.Config{}, nil, cleaner.ConfidenceSafe)
 	defer a.cancel()
 	a.appPickerScr.Apps = apps
 
@@ -212,7 +212,7 @@ func TestUpdateAppPicker_ConfirmStartsUninstallScan(t *testing.T) {
 // screenAppPicker rather than the ordinary flow's screenDashboard.
 func TestUpdateScanning_Back_UninstallFlowReturnsToAppPicker(t *testing.T) {
 	target := cleaner.AppTarget{BundlePath: "/Applications/Foo.app", BundleID: "com.acme.foo", Name: "Foo"}
-	a := NewUninstallApp(context.Background(), false, &config.Config{}, &target)
+	a := NewUninstallApp(context.Background(), false, &config.Config{}, &target, cleaner.ConfidenceSafe)
 	defer a.cancel()
 
 	if a.currentScreen != screenScanning {
@@ -366,5 +366,27 @@ func TestUpdateScanning_UninstallFlow_TargetRunningCheckErrIsNonFatal(t *testing
 	}
 	if !strings.Contains(final.reviewScr.View(), "could not determine whether") {
 		t.Fatalf("View() should surface a softer warning on a check error:\n%s", final.reviewScr.View())
+	}
+}
+
+// The Smart Uninstall flow is re-run with --execute; pointing a dry-run user
+// at `tidymymac execute` would open the cleanup dashboard instead.
+func TestUninstallFlowExecuteHintPointsAtExecuteFlag(t *testing.T) {
+	a := NewUninstallApp(context.Background(), false, &config.Config{}, nil, cleaner.ConfidenceSafe)
+	defer a.cancel()
+	if got := a.executeHint(); !strings.Contains(got, "--execute") || strings.Contains(got, "tidymymac execute") {
+		t.Fatalf("uninstall executeHint() = %q, want advice to re-run with --execute", got)
+	}
+	if got := (App{}).executeHint(); !strings.Contains(got, "tidymymac execute") {
+		t.Fatalf("default executeHint() = %q, want the 'tidymymac execute' advice", got)
+	}
+}
+
+// --min-confidence reaches the review screen's default selection.
+func TestNewUninstallAppKeepsMinConfidence(t *testing.T) {
+	a := NewUninstallApp(context.Background(), false, &config.Config{}, nil, cleaner.ConfidenceReview)
+	defer a.cancel()
+	if a.uninstallMinConfidence != cleaner.ConfidenceReview {
+		t.Fatalf("uninstallMinConfidence = %q, want review", a.uninstallMinConfidence)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/viniciussouzao/tidymymac/internal/config"
 	"github.com/viniciussouzao/tidymymac/internal/elevate"
 	"github.com/viniciussouzao/tidymymac/internal/history"
+	"github.com/viniciussouzao/tidymymac/internal/scriptgen"
 	"github.com/viniciussouzao/tidymymac/internal/tui/screens"
 	"github.com/viniciussouzao/tidymymac/internal/tui/styles"
 	"github.com/viniciussouzao/tidymymac/pkg/sysinfo"
@@ -1546,6 +1547,15 @@ func (a App) updateSummary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	if key.Matches(msg, keys.ShowErrors) {
 		a.summaryScr.ToggleShowErrors()
+		return a, nil
+	}
+
+	if key.Matches(msg, keys.SaveFixScript) {
+		if pending := a.summaryScr.PendingCommands(); len(pending) > 0 {
+			path, err := scriptgen.GenerateFix(pending)
+			a.summaryScr.SavedScriptPath = path
+			a.summaryScr.SaveScriptErr = err
+		}
 		return a, nil
 	}
 

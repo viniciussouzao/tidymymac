@@ -61,14 +61,28 @@ type CleanCategoryResult struct {
 type ItemError struct {
 	Path   string `json:"path,omitempty"`
 	Reason string `json:"reason"`
+	// Command is the shell command a human (or a saved script) can run to
+	// finish the job, set only when the error carries one -- see
+	// cleaner.PermissionFixError.
+	Command string `json:"command,omitempty"`
 }
 
 // MaxPartialErrorDetails bounds CleanCategoryResult.PartialErrorDetails.
 const MaxPartialErrorDetails = 50
 
 // itemErrors converts a cleaner's collected errors into bounded, structured
-// ItemError values. *fs.PathError (what os.Remove & co. return) is split into
-// path and reason; anything else is carried as its message.
+// ItemError values.
+//
+// cleaner.PermissionFixError is checked first so its actionable Command
+// survives into the output; falling through to the generic *fs.PathError
+// case below would find the same underlying error via errors.As (it wraps
+// one) but keep only the bare "permission denied" and drop the command.
+//
+// *fs.PathError (what os.Remove & co. return) is split into path and
+// reason, but only via a direct type assertion, not errors.As: unwrapping
+// through an enriching wrapper here would throw away that wrapper's message
+// the same way the PermissionFixError case would if it were checked second.
+// Anything else is carried as its message.
 func itemErrors(errs []error) (details []ItemError, truncated bool) {
 	for _, err := range errs {
 		if err == nil {
@@ -77,8 +91,12 @@ func itemErrors(errs []error) (details []ItemError, truncated bool) {
 		if len(details) == MaxPartialErrorDetails {
 			return details, true
 		}
-		var pathErr *fs.PathError
-		if errors.As(err, &pathErr) {
+		var fixErr *cleaner.PermissionFixError
+		if errors.As(err, &fixErr) {
+			details = append(details, ItemError{Path: fixErr.Path, Reason: err.Error(), Command: fixErr.Command})
+			continue
+		}
+		if pathErr, ok := err.(*fs.PathError); ok {
 			details = append(details, ItemError{Path: pathErr.Path, Reason: pathErr.Err.Error()})
 			continue
 		}

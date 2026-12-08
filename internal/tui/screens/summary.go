@@ -39,6 +39,13 @@ type SummaryModel struct {
 	// already covers the rest of the card's "separa itens limpos, excluídos
 	// pelo usuário, protegidos e não selecionados" requirement on its own.
 	Breakdown map[cleaner.Category]ReviewBreakdown
+
+	// SavedScriptPath and SaveScriptErr report the outcome of the last "save
+	// fix script" key press (App wires this up when PendingCommands() is
+	// non-empty). Both stay empty until the user asks; this screen never
+	// writes to disk on its own.
+	SavedScriptPath string
+	SaveScriptErr   error
 }
 
 // NewSummary creates a summary from clean results.
@@ -93,6 +100,30 @@ func (m *SummaryModel) SetSize(w, h int) {
 // ToggleShowErrors expands or collapses each category's error detail list.
 func (m *SummaryModel) ToggleShowErrors() {
 	m.ShowErrors = !m.ShowErrors
+}
+
+// PendingCommands collects the shell commands attached to this run's errors
+// -- currently only cleaner.PermissionFixError, raised when AppUninstaller
+// cannot remove a root-owned .app bundle without elevating (see its doc
+// comment). Order follows Results/Errors and duplicates are dropped, so a
+// re-run that hits the same stuck bundle twice does not double the script.
+func (m SummaryModel) PendingCommands() []string {
+	seen := make(map[string]bool)
+	var commands []string
+	for _, r := range m.Results {
+		if r == nil {
+			continue
+		}
+		for _, err := range r.Errors {
+			var fixErr *cleaner.PermissionFixError
+			if !errors.As(err, &fixErr) || seen[fixErr.Command] {
+				continue
+			}
+			seen[fixErr.Command] = true
+			commands = append(commands, fixErr.Command)
+		}
+	}
+	return commands
 }
 
 // View renders the summary screen.
@@ -213,6 +244,26 @@ func (m SummaryModel) View() string {
 		b.WriteString("\n")
 	}
 
+	pendingCommands := m.PendingCommands()
+	if len(pendingCommands) > 0 {
+		b.WriteString("\n")
+		noun := "item needs"
+		if len(pendingCommands) > 1 {
+			noun = "items need"
+		}
+		b.WriteString(styles.Warning.Render(fmt.Sprintf("  %d %s manual removal (permission denied) -- press s to save a fix script", len(pendingCommands), noun)))
+		b.WriteString("\n")
+	}
+	if m.SavedScriptPath != "" {
+		b.WriteString("\n")
+		b.WriteString(styles.Success.Render("  fix script saved: " + m.SavedScriptPath))
+		b.WriteString("\n")
+	} else if m.SaveScriptErr != nil {
+		b.WriteString("\n")
+		b.WriteString(styles.Error.Render("  could not save fix script: " + m.SaveScriptErr.Error()))
+		b.WriteString("\n")
+	}
+
 	b.WriteString("\n")
 	helpText := "  Press enter to re-run or q to quit"
 	if m.ErrorCount > 0 {
@@ -221,6 +272,9 @@ func (m SummaryModel) View() string {
 		} else {
 			helpText += " | e to show error details"
 		}
+	}
+	if len(pendingCommands) > 0 {
+		helpText += " | s to save fix script"
 	}
 	b.WriteString(styles.Help.Render(helpText))
 
@@ -239,12 +293,18 @@ func (m SummaryModel) errorDetail(err error) string {
 		return styles.Error.Render(indent + detail)
 	}
 
-	// os.Remove and friends return *fs.PathError. Keep these common per-item
-	// failures to one compact line: preserve the basename and the reason, and
-	// elide only the middle of the path. This avoids doubling the vertical
-	// space for dozens of failures while still making the cause readable.
-	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) {
+	// os.Remove and friends return *fs.PathError directly (not wrapped).
+	// Keep these common per-item failures to one compact line: preserve the
+	// basename and the reason, and elide only the middle of the path. This
+	// avoids doubling the vertical space for dozens of failures while still
+	// making the cause readable.
+	//
+	// This is a direct type assertion, not errors.As: an error that wraps a
+	// *fs.PathError with its own added context (e.g. cleaner.PermissionFixError,
+	// whose message explains how to fix the failure by hand) must fall
+	// through to the generic rendering below instead of having that context
+	// discarded in favor of the bare "path: reason" it wraps.
+	if pathErr, ok := err.(*fs.PathError); ok {
 		path := utils.SanitizeForTerminal(pathErr.Path)
 		reason := utils.SanitizeForTerminal(pathErr.Err.Error())
 		available := m.Width - len(indent) - 2

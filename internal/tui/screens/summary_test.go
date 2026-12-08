@@ -175,6 +175,84 @@ func TestSummaryShowErrorsSanitizesControlCharacters(t *testing.T) {
 	}
 }
 
+// TestSummaryShowErrorsKeepsWrappedMessageForPermissionFixError guards
+// against the bug a real uninstall run hit: cleaner.PermissionFixError wraps
+// a *fs.PathError (so a permission-denied removal it describes can still be
+// found by errors.As), but errorDetail's compact "path: reason" rendering
+// must not kick in for it -- that would throw away the actionable message
+// ("run `sudo rm -rf ...`") and print the bare "permission denied" the
+// wrapped PathError carries instead.
+func TestSummaryShowErrorsKeepsWrappedMessageForPermissionFixError(t *testing.T) {
+	fixErr := &cleaner.PermissionFixError{
+		Path:    "/Applications/Foo.app",
+		Command: "sudo rm -rf '/Applications/Foo.app'",
+		Err:     &fs.PathError{Op: "unlinkat", Path: "/Applications/Foo.app/Contents/_CodeSignature/CodeResources", Err: errors.New("permission denied")},
+	}
+	summary := NewSummary([]*cleaner.CleanResult{
+		{Category: cleaner.CategoryAppUninstall, Errors: []error{fixErr}},
+	}, false, nil)
+	summary.ToggleShowErrors()
+
+	expanded := summary.View()
+	if !strings.Contains(expanded, "elevated permissions") {
+		t.Errorf("expanded view dropped the actionable message:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, "sudo rm -rf") {
+		t.Errorf("expanded view dropped the fix command:\n%s", expanded)
+	}
+}
+
+// TestSummaryPendingCommandsDedupesAndRendersHint covers the "s to save fix
+// script" affordance: PendingCommands collects the Command from every
+// PermissionFixError across all categories, in order, without duplicates,
+// and the hint/help text only appear when there is at least one.
+func TestSummaryPendingCommandsDedupesAndRendersHint(t *testing.T) {
+	dup := &cleaner.PermissionFixError{Path: "/Applications/Foo.app", Command: "sudo rm -rf '/Applications/Foo.app'", Err: fs.ErrPermission}
+	other := &cleaner.PermissionFixError{Path: "/Applications/Bar.app", Command: "sudo rm -rf '/Applications/Bar.app'", Err: fs.ErrPermission}
+
+	summary := NewSummary([]*cleaner.CleanResult{
+		{Category: cleaner.CategoryAppUninstall, Errors: []error{dup, dup, other}},
+	}, false, nil)
+
+	got := summary.PendingCommands()
+	want := []string{dup.Command, other.Command}
+	if len(got) != len(want) {
+		t.Fatalf("PendingCommands() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("PendingCommands()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	view := summary.View()
+	if !strings.Contains(view, "s to save a fix script") {
+		t.Errorf("view is missing the save-script hint:\n%s", view)
+	}
+	if !strings.Contains(view, "s to save fix script") {
+		t.Errorf("help line is missing the save-script key hint:\n%s", view)
+	}
+
+	summary.SavedScriptPath = "/tmp/tidymymac-fix-20260921-000000.sh"
+	saved := summary.View()
+	if !strings.Contains(saved, summary.SavedScriptPath) {
+		t.Errorf("view does not confirm the saved script path:\n%s", saved)
+	}
+}
+
+func TestSummaryPendingCommandsEmptyWithoutFixErrors(t *testing.T) {
+	summary := NewSummary([]*cleaner.CleanResult{
+		{Category: cleaner.CategoryDocker, Errors: []error{errors.New("boom")}},
+	}, false, nil)
+
+	if got := summary.PendingCommands(); len(got) != 0 {
+		t.Errorf("PendingCommands() = %v, want none", got)
+	}
+	if view := summary.View(); strings.Contains(view, "fix script") {
+		t.Errorf("view must not mention the fix script without a PermissionFixError:\n%s", view)
+	}
+}
+
 func TestSummaryNoErrorsOmitsToggleHint(t *testing.T) {
 	summary := NewSummary([]*cleaner.CleanResult{
 		{Category: cleaner.CategoryTemp, BytesFreed: 10, FilesDeleted: 1},

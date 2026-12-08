@@ -711,6 +711,15 @@ func TestCleanReportsPermissionErrorForAppBundleWithoutBlockingLeftovers(t *test
 		}
 	}
 
+	var fixErr *PermissionFixError
+	if !errors.As(result.Errors[0], &fixErr) {
+		t.Fatalf("errors.As(*PermissionFixError) = false, want the error to carry a fix command")
+	}
+	wantCommand := "sudo rm -rf " + shellQuote(bundle)
+	if fixErr.Command != wantCommand {
+		t.Errorf("Command = %q, want %q", fixErr.Command, wantCommand)
+	}
+
 	if _, err := os.Stat(bundle); err != nil {
 		t.Errorf("the bundle should still be on disk: %v", err)
 	}
@@ -720,6 +729,75 @@ func TestCleanReportsPermissionErrorForAppBundleWithoutBlockingLeftovers(t *test
 	if result.FilesDeleted != len(scanned.Entries)-1 {
 		t.Errorf("FilesDeleted = %d, want %d: one failure never aborts the batch",
 			result.FilesDeleted, len(scanned.Entries)-1)
+	}
+}
+
+// TestCleanReportsPermissionErrorForNestedBundleFileWithoutBlockingLeftovers
+// covers the case a real run hit: os.RemoveAll can fail on a file buried
+// several levels inside the bundle (here Contents/_CodeSignature/CodeResources,
+// mirroring a real app's code signature) rather than on the bundle's own
+// parent directory, as the sibling test above does. The failing path *inside*
+// the returned error is the nested file, not BundlePath -- describeRemovalError
+// must still recognise this as the bundle-removal case (it matches on
+// entry.Path, the top-level Scan entry for the whole bundle, not on which
+// path os.RemoveAll happened to name in its error) and produce the same
+// actionable PermissionFixError rather than a bare "permission denied".
+func TestCleanReportsPermissionErrorForNestedBundleFileWithoutBlockingLeftovers(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: no path is unwritable")
+	}
+
+	home := t.TempDir()
+	appRoot := filepath.Join(home, "Applications")
+	bundle := createTestApp(t, appRoot, "Acme Editor.app", "com.acme.editor")
+
+	codeSigDir := filepath.Join(bundle, "Contents", "_CodeSignature")
+	if err := os.MkdirAll(codeSigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codeSigDir, "CodeResources"), []byte("sig"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newTestUninstaller(home, AppTarget{
+		BundlePath: bundle,
+		BundleID:   "com.acme.editor",
+		Name:       "Acme Editor",
+	})
+	c.SetProcessChecker(&fakeProcessChecker{running: false})
+
+	scanned, err := c.Scan(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("Scan() error: %v", err)
+	}
+
+	// Unlike the sibling test, appRoot and the bundle itself stay writable --
+	// only _CodeSignature loses write permission, so os.RemoveAll gets all
+	// the way down to CodeResources before it fails.
+	if err := os.Chmod(codeSigDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(codeSigDir, 0o755) })
+
+	result, err := c.Clean(t.Context(), scanned.Entries, false, nil)
+	if err != nil {
+		t.Fatalf("Clean() error: %v", err)
+	}
+
+	if len(result.Errors) != 1 {
+		t.Fatalf("Errors = %v, want exactly one (the bundle)", result.Errors)
+	}
+
+	var fixErr *PermissionFixError
+	if !errors.As(result.Errors[0], &fixErr) {
+		t.Fatalf("errors.As(*PermissionFixError) = false, got %q -- the nested failing path must not defeat the bundle-level match", result.Errors[0])
+	}
+	if fixErr.Path != bundle {
+		t.Errorf("Path = %q, want the bundle path %q, not the nested file that actually failed", fixErr.Path, bundle)
+	}
+	wantCommand := "sudo rm -rf " + shellQuote(bundle)
+	if fixErr.Command != wantCommand {
+		t.Errorf("Command = %q, want %q", fixErr.Command, wantCommand)
 	}
 }
 

@@ -869,3 +869,27 @@ func TestWritePartialErrors_RendersPathReasonAndTruncation(t *testing.T) {
 		t.Fatalf("a category without partial errors must render nothing, got %q", b.String())
 	}
 }
+
+// TestWritePartialErrors_RendersFixCommand covers ItemError.Command, set for
+// a cleaner.PermissionFixError (e.g. AppUninstaller's root-owned bundle
+// case): the CLI must surface the exact command the user can run to finish
+// the job, not just say the removal failed.
+func TestWritePartialErrors_RendersFixCommand(t *testing.T) {
+	var b strings.Builder
+	writePartialErrors(&b, commands.CleanCategoryResult{
+		Name:          "Uninstall App",
+		PartialErrors: 1,
+		PartialErrorDetails: []commands.ItemError{
+			{
+				Path:    "/Applications/Foo.app",
+				Reason:  "removing /Applications/Foo.app requires elevated permissions, not supported yet -- run `sudo rm -rf '/Applications/Foo.app'` manually, or drag it to Trash: permission denied",
+				Command: "sudo rm -rf '/Applications/Foo.app'",
+			},
+		},
+	}, "  ")
+
+	out := b.String()
+	if !strings.Contains(out, "    fix: sudo rm -rf '/Applications/Foo.app'") {
+		t.Fatalf("output %q missing the fix command line", out)
+	}
+}

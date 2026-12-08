@@ -12,6 +12,32 @@ import (
 	"github.com/viniciussouzao/tidymymac/internal/safety"
 )
 
+// PermissionFixError is a removal failure this process could not perform
+// itself because it lacks the privileges the target requires, paired with
+// the exact shell command a human (or a saved script) can run to finish the
+// job. Today the only producer is describeRemovalError, for a .app bundle
+// under /Applications owned by root -- see the RequiresSudo doc comment on
+// AppUninstaller for why this cleaner reports rather than elevates.
+//
+// Callers that want to offer the fix (internal/commands' JSON/CLI output,
+// the TUI summary screen's "save a script" option) find this with
+// errors.As; anything that just wants a readable message can keep treating
+// it like any other error.
+type PermissionFixError struct {
+	Path    string
+	Command string
+	Err     error
+}
+
+func (e *PermissionFixError) Error() string {
+	return fmt.Sprintf(
+		"removing %s requires elevated permissions, not supported yet -- run `%s` manually, or drag it to Trash: %v",
+		e.Path, e.Command, e.Err,
+	)
+}
+
+func (e *PermissionFixError) Unwrap() error { return e.Err }
+
 // AppTarget identifies a single installed application that the user asked to
 // uninstall. It is resolved before the cleaner is built (see
 // DiscoverInstalledApps) and is immutable for the lifetime of an AppUninstaller.
@@ -432,12 +458,36 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 // means "nothing was touched at all", which is reserved for the running-app and
 // unverifiable-target refusals; conflating the two would hide the fact that the
 // rest of the batch did go through.
+//
+// The comparison goes through filepath.Clean, matching every other
+// entry.Path/BundlePath comparison in this file (see Scan and Clean above):
+// entry.Path is always the bundle path verbatim from appBundleCandidate, so
+// this is defensive rather than a fix for an observed mismatch, but a raw ==
+// here would be the one comparison in the file that could silently stop
+// matching if that invariant ever drifted.
 func (c *AppUninstaller) describeRemovalError(entry FileEntry, err error) error {
-	if c.target.BundlePath != "" && entry.Path == c.target.BundlePath && os.IsPermission(err) {
-		return fmt.Errorf(
-			"removing the app bundle requires elevated permissions, not supported yet -- "+
-				"remove %s manually or drag it to Trash: %w", entry.Path, err,
-		)
+	if c.target.BundlePath != "" && filepath.Clean(entry.Path) == filepath.Clean(c.target.BundlePath) && os.IsPermission(err) {
+		return &PermissionFixError{
+			Path:    entry.Path,
+			Command: sudoRemoveCommand(entry.Path),
+			Err:     err,
+		}
 	}
 	return err
+}
+
+// sudoRemoveCommand builds the shell command that finishes a removal this
+// process could not perform itself. `rm -rf` is used even though entry.Path
+// may be the bundle itself (a directory) or, in principle, a single file: -r
+// is a no-op on a plain file and -f silences the "no such file" case if the
+// user has already removed it by hand between runs.
+func sudoRemoveCommand(path string) string {
+	return "sudo rm -rf " + shellQuote(path)
+}
+
+// shellQuote wraps path in single quotes for safe use in a generated shell
+// command, escaping any single quote it contains. Mirrors the escaping
+// internal/scriptgen does for the same reason.
+func shellQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }

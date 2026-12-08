@@ -277,6 +277,9 @@ func writePartialErrors(b *strings.Builder, category commands.CleanCategoryResul
 		} else {
 			fmt.Fprintf(b, "%s  %s\n", indent, reason)
 		}
+		if ie.Command != "" {
+			fmt.Fprintf(b, "%s    fix: %s\n", indent, utils.SanitizeForTerminal(ie.Command))
+		}
 	}
 	if category.PartialErrorsTruncated {
 		fmt.Fprintf(b, "%s  ... %d more not shown\n", indent, category.PartialErrors-len(category.PartialErrorDetails))

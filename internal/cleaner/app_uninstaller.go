@@ -745,7 +745,7 @@ func checkBundleRemovable(ctx context.Context, entry FileEntry) error {
 // remove entries from it.
 func checkDeletable(path string, info fs.FileInfo, isDir bool) error {
 	if info != nil {
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Flags&bsdFlagsUndeletable != 0 {
+		if flags, ok := fileFlags(info); ok && flags&bsdFlagsUndeletable != 0 {
 			return &fs.PathError{Op: "remove", Path: path, Err: syscall.EPERM}
 		}
 	}

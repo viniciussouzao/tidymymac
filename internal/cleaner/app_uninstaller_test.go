@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -802,10 +801,10 @@ func TestCleanRefusesBundleWithImmutableFileWithoutPartialRemoval(t *testing.T) 
 	if err := os.WriteFile(locked, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Chflags(locked, bsdFlagUserImmutable); err != nil {
+	if err := setFileFlags(locked, bsdFlagUserImmutable); err != nil {
 		t.Skipf("chflags not supported here: %v", err)
 	}
-	t.Cleanup(func() { _ = syscall.Chflags(locked, 0) })
+	t.Cleanup(func() { _ = setFileFlags(locked, 0) })
 
 	c := newTestUninstaller(home, AppTarget{BundlePath: bundle, BundleID: "com.acme.editor", Name: "Acme Editor"})
 	c.SetProcessChecker(&fakeProcessChecker{running: false})

@@ -18,11 +18,14 @@ import (
 
 // SummaryModel is the final screen showing cleanup results.
 type SummaryModel struct {
-	Results     []*cleaner.CleanResult
-	TotalFreed  int64
-	TotalFiles  int
-	TotalTime   time.Duration
-	ErrorCount  int
+	Results    []*cleaner.CleanResult
+	TotalFreed int64
+	TotalFiles int
+	TotalTime  time.Duration
+	ErrorCount int
+	// KeptCount counts the selected items the cleaner deliberately kept
+	// (cleaner.PreservedError) -- reported, but not as failures.
+	KeptCount   int
 	DryRun      bool
 	Celebration string
 	Width       int
@@ -72,7 +75,9 @@ func NewSummary(results []*cleaner.CleanResult, dryRun bool, breakdown map[clean
 		m.TotalFreed += r.BytesFreed
 		m.TotalFiles += r.FilesDeleted
 		m.TotalTime += r.Duration
-		m.ErrorCount += len(r.Errors)
+		failed, kept := splitErrors(r.Errors)
+		m.ErrorCount += failed
+		m.KeptCount += kept
 	}
 
 	if !dryRun {
@@ -91,7 +96,7 @@ func celebrationResults(results []*cleaner.CleanResult) []celebration.Result {
 		converted = append(converted, celebration.Result{
 			Category:   result.Category,
 			BytesFreed: result.BytesFreed,
-			Failed:     len(result.Errors) > 0,
+			Failed:     hasFailure(result.Errors),
 		})
 	}
 	return converted
@@ -108,28 +113,75 @@ func (m *SummaryModel) ToggleShowErrors() {
 	m.ShowErrors = !m.ShowErrors
 }
 
-// PendingCommands collects the shell commands attached to this run's errors
-// -- currently only cleaner.PermissionFixError, raised when AppUninstaller
-// cannot remove a root-owned .app bundle without elevating (see its doc
-// comment). Order follows Results/Errors and duplicates are dropped, so a
+// PendingCommands collects the shell commands that finish what this run
+// could not do itself, in the order a script must run them: first every
+// cleaner.PermissionFixError command (a root-owned .app bundle AppUninstaller
+// declined to elevate for -- see its doc comment), then the follow-up command
+// of every cleaner.PreservedError kept because of it. The follow-ups remove
+// support files, which is only an uninstall once the bundle is gone, so they
+// are never returned without at least one bundle command ahead of them; the
+// generated script stops at the first failure. Duplicates are dropped, so a
 // re-run that hits the same stuck bundle twice does not double the script.
 func (m SummaryModel) PendingCommands() []string {
+	fixes, followUps := m.pendingCommandGroups()
+	commands := make([]string, 0, len(fixes)+len(followUps))
+	commands = append(commands, fixes...)
+	return append(commands, followUps...)
+}
+
+// pendingCommandGroups returns PendingCommands split into its two parts:
+// the elevated bundle removals, and the kept items' follow-ups (always empty
+// when there is no bundle removal to run first).
+func (m SummaryModel) pendingCommandGroups() (fixes, followUps []string) {
 	seen := make(map[string]bool)
-	var commands []string
 	for _, r := range m.Results {
 		if r == nil {
 			continue
 		}
 		for _, err := range r.Errors {
 			var fixErr *cleaner.PermissionFixError
-			if !errors.As(err, &fixErr) || seen[fixErr.Command] {
+			if errors.As(err, &fixErr) {
+				if fixErr.Command != "" && !seen[fixErr.Command] {
+					seen[fixErr.Command] = true
+					fixes = append(fixes, fixErr.Command)
+				}
 				continue
 			}
-			seen[fixErr.Command] = true
-			commands = append(commands, fixErr.Command)
+			var kept *cleaner.PreservedError
+			if errors.As(err, &kept) && kept.Command != "" && !seen[kept.Command] {
+				seen[kept.Command] = true
+				followUps = append(followUps, kept.Command)
+			}
 		}
 	}
-	return commands
+	if len(fixes) == 0 {
+		return nil, nil
+	}
+	return fixes, followUps
+}
+
+// isKept reports whether err is a deliberate keep rather than a failure.
+func isKept(err error) bool {
+	var kept *cleaner.PreservedError
+	return errors.As(err, &kept)
+}
+
+// hasFailure reports whether errs holds at least one real failure.
+func hasFailure(errs []error) bool {
+	failed, _ := splitErrors(errs)
+	return failed > 0
+}
+
+// splitErrors counts a result's real failures and its deliberately kept items.
+func splitErrors(errs []error) (failed, kept int) {
+	for _, err := range errs {
+		if isKept(err) {
+			kept++
+		} else {
+			failed++
+		}
+	}
+	return failed, kept
 }
 
 // View renders the summary screen.
@@ -184,8 +236,19 @@ func (m SummaryModel) View() string {
 			b.WriteString(styles.Dim.Render(" (" + strings.Join(parts, ", ") + ")"))
 		}
 
-		if len(r.Errors) > 0 && !m.ShowErrors {
-			b.WriteString(styles.Error.Render(fmt.Sprintf(" (%d error%s)", len(r.Errors), pluralSuffix(len(r.Errors), "", "s"))))
+		if failed, kept := splitErrors(r.Errors); !m.ShowErrors && (failed > 0 || kept > 0) {
+			var parts []string
+			if failed > 0 {
+				parts = append(parts, fmt.Sprintf("%d error%s", failed, pluralSuffix(failed, "", "s")))
+			}
+			if kept > 0 {
+				parts = append(parts, fmt.Sprintf("%d kept", kept))
+			}
+			style := styles.Warning
+			if failed > 0 {
+				style = styles.Error
+			}
+			b.WriteString(style.Render(" (" + strings.Join(parts, ", ") + ")"))
 		}
 		b.WriteString("\n")
 
@@ -240,7 +303,11 @@ func (m SummaryModel) View() string {
 	b.WriteString("\n")
 
 	if m.ErrorCount > 0 {
-		b.WriteString(styles.Warning.Render(fmt.Sprintf("  %d errors occurred (permission denied, etc.)", m.ErrorCount)))
+		b.WriteString(styles.Warning.Render(fmt.Sprintf("  %d error%s occurred (permission denied, etc.)", m.ErrorCount, pluralSuffix(m.ErrorCount, "", "s"))))
+		b.WriteString("\n")
+	}
+	if m.KeptCount > 0 {
+		b.WriteString(styles.Warning.Render(fmt.Sprintf("  %d selected item%s kept on purpose (see details)", m.KeptCount, pluralSuffix(m.KeptCount, "", "s"))))
 		b.WriteString("\n")
 	}
 
@@ -254,14 +321,18 @@ func (m SummaryModel) View() string {
 		b.WriteString("\n")
 	}
 
-	pendingCommands := m.PendingCommands()
-	if len(pendingCommands) > 0 {
+	fixes, followUps := m.pendingCommandGroups()
+	if len(fixes) > 0 {
 		b.WriteString("\n")
 		noun := "item needs"
-		if len(pendingCommands) > 1 {
+		if len(fixes) > 1 {
 			noun = "items need"
 		}
-		b.WriteString(styles.Warning.Render(fmt.Sprintf("  %d %s manual removal (permission denied) -- press s to save a fix script", len(pendingCommands), noun)))
+		line := fmt.Sprintf("  %d %s manual removal (permission denied) -- press s to save a fix script", len(fixes), noun)
+		if len(followUps) > 0 {
+			line += fmt.Sprintf(" (it then also removes the %d item%s kept because of it)", len(followUps), pluralSuffix(len(followUps), "", "s"))
+		}
+		b.WriteString(styles.Warning.Render(line))
 		b.WriteString("\n")
 	}
 	if m.SavedScriptPath != "" {
@@ -276,14 +347,14 @@ func (m SummaryModel) View() string {
 
 	b.WriteString("\n")
 	helpText := "  Press enter to re-run or q to quit"
-	if m.ErrorCount > 0 {
+	if m.ErrorCount > 0 || m.KeptCount > 0 {
 		if m.ShowErrors {
 			helpText += " | e to hide error details"
 		} else {
 			helpText += " | e to show error details"
 		}
 	}
-	if len(pendingCommands) > 0 {
+	if len(fixes) > 0 {
 		helpText += " | s to save fix script"
 	}
 	b.WriteString(styles.Help.Render(helpText))
@@ -298,9 +369,15 @@ func (m SummaryModel) View() string {
 func (m SummaryModel) errorDetail(err error) string {
 	const indent = "        "
 
+	// A deliberately kept item is not a failure: same layout, warning color.
+	style := styles.Error
+	if isKept(err) {
+		style = styles.Warning
+	}
+
 	detail := utils.SanitizeForTerminal(err.Error())
 	if m.Width <= len(indent)+1 {
-		return styles.Error.Render(indent + detail)
+		return style.Render(indent + detail)
 	}
 
 	// os.Remove and friends return *fs.PathError directly (not wrapped).
@@ -321,14 +398,14 @@ func (m SummaryModel) errorDetail(err error) string {
 		pathWidth := available - ansi.StringWidth(": "+reason)
 		if pathWidth >= 12 {
 			line := indent + truncatePath(path, pathWidth) + ": " + reason
-			return styles.Error.Render(line)
+			return style.Render(line)
 		}
 	}
 
 	wrapped := ansi.Hardwrap(detail, m.Width-len(indent)-2, false)
 	lines := strings.Split(wrapped, "\n")
 	for i := range lines {
-		lines[i] = styles.Error.Render(indent + lines[i])
+		lines[i] = style.Render(indent + lines[i])
 	}
 	return strings.Join(lines, "\n")
 }

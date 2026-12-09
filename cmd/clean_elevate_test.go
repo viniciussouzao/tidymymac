@@ -882,7 +882,7 @@ func TestWritePartialErrors_RendersFixCommand(t *testing.T) {
 		PartialErrorDetails: []commands.ItemError{
 			{
 				Path:    "/Applications/Foo.app",
-				Reason:  "removing /Applications/Foo.app requires elevated permissions, not supported yet -- run `sudo rm -rf '/Applications/Foo.app'` manually, or drag it to Trash: permission denied",
+				Reason:  "removing /Applications/Foo.app requires elevated permissions -- uninstall it interactively (or with --prompt-sudo) to be asked for your administrator password, or run `sudo rm -rf '/Applications/Foo.app'` manually: permission denied",
 				Command: "sudo rm -rf '/Applications/Foo.app'",
 			},
 		},
@@ -891,5 +891,30 @@ func TestWritePartialErrors_RendersFixCommand(t *testing.T) {
 	out := b.String()
 	if !strings.Contains(out, "    fix: sudo rm -rf '/Applications/Foo.app'") {
 		t.Fatalf("output %q missing the fix command line", out)
+	}
+}
+
+func TestWritePartialErrors_RendersKeptItems(t *testing.T) {
+	var b strings.Builder
+	writePartialErrors(&b, commands.CleanCategoryResult{
+		Name:          "Uninstall App",
+		PartialErrors: 2,
+		PartialErrorDetails: []commands.ItemError{
+			{Path: "/L/Containers/a", Reason: "preserving /L/Containers/a: kept", Command: "rm -rf '/L/Containers/a'", Kept: true},
+			{Path: "/L/Group Containers/g", Reason: "refusing to remove /L/Group Containers/g: shared", Kept: true},
+		},
+	}, "  ")
+
+	out := b.String()
+	for _, want := range []string{
+		"    kept on purpose; once the fix above succeeds: rm -rf '/L/Containers/a'",
+		"    kept on purpose\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output %q missing %q", out, want)
+		}
+	}
+	if strings.Contains(out, "fix: rm -rf") {
+		t.Errorf("a kept item's follow-up must not read as a standalone fix: %q", out)
 	}
 }

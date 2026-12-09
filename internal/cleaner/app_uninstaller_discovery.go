@@ -196,6 +196,7 @@ func (c *AppUninstaller) findLeftoverCandidates(ctx context.Context, otherApps [
 	libraryDir := filepath.Join(c.homeDir, "Library")
 	altNames := c.bundleAltNames(ctx)
 	vendor := bundleIDVendor(c.target.BundleID)
+	teamID := c.bundleTeamID(ctx)
 
 	for _, rel := range appUninstallLibraryDirs {
 		if err := ctx.Err(); err != nil {
@@ -224,7 +225,7 @@ func (c *AppUninstaller) findLeftoverCandidates(ctx context.Context, otherApps [
 				continue
 			}
 
-			reason, ok := c.matchReasonFor(rel, entry.Name(), altNames, otherApps)
+			reason, ok := c.matchReasonFor(rel, stripTeamIDPrefix(rel, entry.Name(), teamID), altNames, otherApps)
 			if !ok {
 				// "Application Support/Google/Chrome": an app that files its
 				// data under a vendor folder. Only the child named after the
@@ -407,6 +408,44 @@ func (c *AppUninstaller) bundleAltNames(ctx context.Context) []string {
 		names = append(names, name)
 	}
 	return names
+}
+
+// teamIDPrefixRoots are the Library roots where a sandboxed app files data
+// under "<TeamID>.<identifier>": App Groups ("Group Containers/
+// S8EX82NJP6.com.macpaw.CleanMyMac-mas") and the containers of helpers and
+// login items whose own bundle identifier carries the Team ID
+// ("Containers/S8EX82NJP6.com.macpaw.CleanMyMac-mas.HealthMonitor").
+var teamIDPrefixRoots = map[string]bool{
+	libraryRootContainers:      true,
+	libraryRootGroupContainers: true,
+}
+
+// bundleTeamID returns the Team Identifier the target is signed with, or ""
+// when there is no reader, no bundle, or no Team ID.
+func (c *AppUninstaller) bundleTeamID(ctx context.Context) string {
+	if c.teamIDReader == nil || c.target.BundlePath == "" {
+		return ""
+	}
+	if id := c.teamIDReader(ctx, c.target.BundlePath); isTeamID(id) {
+		return id
+	}
+	return ""
+}
+
+// stripTeamIDPrefix removes the target's own "<TeamID>." prefix from an item
+// name in the roots that use it, so the identifier behind it goes through the
+// usual matching. Only the exact Team ID the target is signed with is
+// stripped: the identifier left over must still match the target's bundle
+// ID, so the vendor's other products under the same Team ID
+// ("S8EX82NJP6.com.macpaw.CleanMyMac5.CLI") stay out.
+func stripTeamIDPrefix(rel, name, teamID string) string {
+	if teamID == "" || !teamIDPrefixRoots[rel] {
+		return name
+	}
+	if rest, ok := strings.CutPrefix(name, teamID+"."); ok && rest != "" {
+		return rest
+	}
+	return name
 }
 
 // bundleIDVendor returns the vendor component of a reverse-DNS bundle

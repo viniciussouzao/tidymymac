@@ -22,6 +22,7 @@ import (
 	"github.com/viniciussouzao/tidymymac/internal/tui/screens"
 	"github.com/viniciussouzao/tidymymac/internal/tui/styles"
 	"github.com/viniciussouzao/tidymymac/pkg/sysinfo"
+	"github.com/viniciussouzao/tidymymac/pkg/utils"
 )
 
 type screen int
@@ -197,6 +198,12 @@ type App struct {
 	// are still cleaning asynchronously. See pendingElevationState.
 	pendingElevation *pendingElevationState
 
+	// bundleElevationErr holds why the Smart Uninstall flow's elevated
+	// removal of a root-owned bundle failed (nil when it succeeded or was
+	// never needed). It is attached to that category's result once its
+	// ordinary clean completes. See startBundleElevation.
+	bundleElevationErr error
+
 	// revalidating is true while a revalidateCmd dispatched from updateReview
 	// is in flight, so a second enter press can't dispatch another one
 	// racing it. revalidateSeq is stamped into each dispatch's
@@ -320,7 +327,12 @@ func (a *App) startUninstallScan(target cleaner.AppTarget) {
 	a.uninstallScanCtx, a.uninstallScanCancel = context.WithCancel(a.ctx)
 
 	registry := cleaner.NewRegistry()
-	registry.Register(cleaner.NewAppUninstaller(target))
+	au := cleaner.NewAppUninstaller(target)
+	// The TUI can always prompt: a root-owned bundle is removed through the
+	// elevated helper right before cleaning (see startBundleElevation), so
+	// the dry-run preview shows it as removable rather than as a failure.
+	au.SetBundleElevation(true)
+	registry.Register(au)
 	a.registry = registry
 
 	a.scanningScr = screens.NewScanning([]string{string(cleaner.CategoryAppUninstall)}, registry)
@@ -466,6 +478,10 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case directCleanCompleteMsg:
 		return a.handleDirectCleanComplete(msg)
 
+	case bundleElevateCompleteMsg:
+		a.bundleElevationErr = msg.err
+		return a.startNextClean()
+
 	case revalidateCompleteMsg:
 		return a.handleRevalidateComplete(msg)
 
@@ -537,6 +553,13 @@ func (a App) handleScanComplete(msg scanCompleteMsg) (tea.Model, tea.Cmd) {
 
 func (a App) handleCleanComplete(msg cleanCompleteMsg) (tea.Model, tea.Cmd) {
 	a.cleanMsgCh = nil
+	if msg.category == cleaner.CategoryAppUninstall && a.bundleElevationErr != nil && msg.result != nil {
+		// The clean itself reports the bundle it still found (and the
+		// leftovers it kept because of it); this says why the password step
+		// did not take care of it.
+		msg.result.Errors = append([]error{fmt.Errorf("removing the application with administrator privileges failed: %w", a.bundleElevationErr)}, msg.result.Errors...)
+		a.bundleElevationErr = nil
+	}
 	a.cleaningScr.UpdateCleanResult(msg.category, msg.result, msg.err)
 
 	if a.cleaningScr.Done {
@@ -976,6 +999,75 @@ func (a App) handleDirectCleanComplete(msg directCleanCompleteMsg) (tea.Model, t
 	}
 	return a, elevateCmd(a.ctx, plan, direct)
 }
+
+// bundleElevateCompleteMsg carries the outcome of the Smart Uninstall flow's
+// elevated bundle removal: nil when the helper removed the bundle.
+type bundleElevateCompleteMsg struct {
+	err error
+}
+
+// startBundleElevation is the Smart Uninstall flow's password step. When the
+// user is executing and approved a bundle this process cannot remove (an App
+// Store app owned by root), it hands the terminal to sudo and removes that
+// one bundle through the elevated helper's app-bundle job -- nothing else
+// crosses the privilege boundary. The ordinary clean of the category then
+// runs unchanged: it finds the bundle gone and removes the leftovers as the
+// user, or, if the elevation was declined or failed, finds it still there and
+// keeps them. It returns nil when there is nothing to elevate.
+func (a App) startBundleElevation() tea.Cmd {
+	if !a.uninstallFlow || !a.executeMode {
+		return nil
+	}
+	c, ok := a.registry.Get(cleaner.CategoryAppUninstall)
+	if !ok {
+		return nil
+	}
+	au, ok := c.(*cleaner.AppUninstaller)
+	if !ok {
+		return nil
+	}
+	var entries []cleaner.FileEntry
+	for _, cat := range a.cleaningScr.Categories {
+		if cat.Category == cleaner.CategoryAppUninstall {
+			entries = append(entries, config.StripProtected(cat.Entries)...)
+		}
+	}
+	bundle, needs := au.BundleRemovalNeedsElevation(a.ctx, entries)
+	if !needs {
+		return nil
+	}
+	run := &bundleElevateRun{ctx: a.ctx, target: au.Target(), path: bundle.Path}
+	return tea.Exec(run, func(error) tea.Msg {
+		// run.err, not the callback's error: see elevateCmd.
+		return bundleElevateCompleteMsg{err: run.err}
+	})
+}
+
+// bundleElevateRun is the tea.Exec adapter for the app-bundle job, like
+// elevateRun is for sudo categories. It explains, right above sudo's own
+// branded prompt, why a password is being asked for.
+type bundleElevateRun struct {
+	ctx    context.Context
+	target cleaner.AppTarget
+	path   string
+	err    error
+}
+
+func (b *bundleElevateRun) SetStdin(io.Reader)  {}
+func (b *bundleElevateRun) SetStdout(io.Writer) {}
+func (b *bundleElevateRun) SetStderr(io.Writer) {}
+
+func (b *bundleElevateRun) Run() error {
+	fmt.Fprintf(os.Stderr, "\n%s belongs to root. tidymymac needs your administrator password to remove it;\nonly this application bundle is removed with elevated privileges.\n\n", utils.SanitizeForTerminal(b.path))
+	result, err := invokeBundleElevation(b.ctx, elevate.NewAppBundlePlan(b.target, false))
+	b.err = elevate.AppBundleRemoved(result, err)
+	return b.err
+}
+
+// invokeBundleElevation is elevate.Invoke behind a seam, so tests can fake
+// the outcome without a real sudo prompt. Production code must never
+// reassign it.
+var invokeBundleElevation = elevate.Invoke
 
 // elevateRun adapts elevate.Invoke to bubbletea's tea.Exec: tea.Exec releases
 // the terminal for the duration of Run() so sudo's own password prompt can
@@ -1467,6 +1559,11 @@ func (a App) handleRevalidateComplete(msg revalidateCompleteMsg) (tea.Model, tea
 	a.cleaningScr.SetSize(a.width, a.height)
 	a.currentScreen = screenCleaning
 	a.cleanStartTime = time.Now()
+	a.bundleElevationErr = nil
+
+	if cmd := a.startBundleElevation(); cmd != nil {
+		return a, cmd
+	}
 
 	if a.reviewScr.ShouldWarnAboutSudo() && a.reviewScr.AuthenticateSudo {
 		return a.startElevation()

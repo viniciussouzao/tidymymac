@@ -717,6 +717,19 @@ func TestCleanPreservesLeftoversWhenAppBundleCannotBeRemoved(t *testing.T) {
 				if !strings.Contains(e.Error(), "preserving") || !strings.Contains(e.Error(), "still installed") {
 					t.Errorf("leftover error = %q, want it to say the file was preserved and why", e)
 				}
+				// Kept, not failed -- and with the command that finishes the
+				// uninstall once the bundle's own sudo command has run.
+				var kept *PreservedError
+				if !errors.As(e, &kept) {
+					t.Errorf("leftover error = %q, want a *PreservedError", e)
+					continue
+				}
+				if kept.Path != leftover && kept.Path != prefs {
+					t.Errorf("PreservedError.Path = %q, want one of the leftovers", kept.Path)
+				}
+				if want := "rm -rf " + shellQuote(kept.Path); kept.Command != want {
+					t.Errorf("PreservedError.Command = %q, want %q", kept.Command, want)
+				}
 			}
 
 			for _, path := range []string{bundle, leftover, prefs} {
@@ -1295,5 +1308,172 @@ func TestReadBundleNamesReadsInfoPlist(t *testing.T) {
 	}
 	if got := readBundleNames(t.Context(), filepath.Join(dir, "missing.plist")); len(got) != 0 {
 		t.Errorf("readBundleNames(missing) = %v, want none", got)
+	}
+}
+
+// A sandboxed App Store app files its App Group, and the containers of login
+// items whose identifier carries the Team ID, under "<TeamID>.<identifier>"
+// (CleanMyMac from the App Store, signed by S8EX82NJP6). Only the target's
+// own Team ID is stripped, and the identifier behind it must still match.
+func TestFindLeftoverCandidatesMatchesTeamIDPrefixedContainers(t *testing.T) {
+	home := t.TempDir()
+	library := filepath.Join(home, "Library")
+	group := createDir(t, library, "Group Containers", "S8EX82NJP6.com.macpaw.CleanMyMac-mas")
+	helper := createDir(t, library, "Containers", "S8EX82NJP6.com.macpaw.CleanMyMac-mas.HealthMonitor")
+	// The vendor's other product under the same Team ID.
+	otherProduct := createDir(t, library, "Group Containers", "S8EX82NJP6.com.macpaw.CleanMyMac5.CLI")
+	// Same identifier, different signer: not the target's group.
+	otherTeam := createDir(t, library, "Group Containers", "ABCDE12345.com.macpaw.CleanMyMac-mas")
+	// Name-keyed roots never carry a Team ID prefix.
+	notPrefixRoot := createDir(t, library, "Application Support", "S8EX82NJP6.com.macpaw.CleanMyMac-mas")
+
+	c := newTestUninstaller(home, AppTarget{
+		BundlePath: "/Applications/CleanMyMac_5_MAS.app",
+		BundleID:   "com.macpaw.CleanMyMac-mas",
+		Name:       "CleanMyMac_5_MAS",
+	})
+	var gotBundle string
+	c.teamIDReader = func(_ context.Context, bundlePath string) string {
+		gotBundle = bundlePath
+		return "S8EX82NJP6"
+	}
+
+	candidates, _, err := c.findLeftoverCandidates(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("findLeftoverCandidates() error: %v", err)
+	}
+	if gotBundle != "/Applications/CleanMyMac_5_MAS.app" {
+		t.Errorf("teamIDReader got %q, want the bundle path", gotBundle)
+	}
+
+	gotGroup := candidateByPath(t, candidates, group)
+	if gotGroup.reason.Source != matchSourceExactBundleID || !gotGroup.shared {
+		t.Errorf("group candidate = %+v, want exact bundle id and shared", gotGroup)
+	}
+	if conf := scoreCandidate([]MatchReason{gotGroup.reason}, confidenceFlags{Shared: true}); conf.Band != ConfidenceCaution {
+		t.Errorf("group band = %q, want %q", conf.Band, ConfidenceCaution)
+	}
+
+	gotHelper := candidateByPath(t, candidates, helper)
+	if gotHelper.reason.Source != matchSourceBundleIDPrefix || !gotHelper.isContainerData {
+		t.Errorf("helper candidate = %+v, want bundle id prefix and container data", gotHelper)
+	}
+
+	for _, path := range []string{otherProduct, otherTeam, notPrefixRoot} {
+		for _, cand := range candidates {
+			if cand.entry.Path == path {
+				t.Errorf("did not expect candidate %q", path)
+			}
+		}
+	}
+}
+
+// Without a readable Team ID (no reader, unsigned, Apple's own apps report
+// "not set") nothing is stripped, so a prefixed name matches nothing.
+func TestFindLeftoverCandidatesIgnoresTeamIDPrefixWithoutTeamID(t *testing.T) {
+	for name, reader := range map[string]func(context.Context, string) string{
+		"no reader": nil,
+		"not set":   func(context.Context, string) string { return "not set" },
+		"empty":     func(context.Context, string) string { return "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			group := createDir(t, filepath.Join(home, "Library"), "Group Containers", "S8EX82NJP6.com.macpaw.CleanMyMac-mas")
+			c := newTestUninstaller(home, AppTarget{
+				BundlePath: "/Applications/CleanMyMac_5_MAS.app",
+				BundleID:   "com.macpaw.CleanMyMac-mas",
+				Name:       "CleanMyMac_5_MAS",
+			})
+			c.teamIDReader = reader
+
+			candidates, _, err := c.findLeftoverCandidates(t.Context(), nil)
+			if err != nil {
+				t.Fatalf("findLeftoverCandidates() error: %v", err)
+			}
+			for _, cand := range candidates {
+				if cand.entry.Path == group {
+					t.Errorf("did not expect candidate %q", group)
+				}
+			}
+		})
+	}
+}
+
+func TestParseTeamID(t *testing.T) {
+	cases := map[string]string{
+		"Executable=/x\nTeamIdentifier=S8EX82NJP6\nSealed Resources version=2\n": "S8EX82NJP6",
+		"TeamIdentifier=not set\n":                   "",
+		"/x.app: code object is not signed at all\n": "",
+		"TeamIdentifier=s8ex82njp6\n":                "",
+		"TeamIdentifier=S8EX82NJP6X\n":               "",
+		"":                                           "",
+		"  TeamIdentifier=UBF8T346G9  \nTeamIdentifier=X\n": "UBF8T346G9",
+	}
+	for out, want := range cases {
+		if got := parseTeamID(out); got != want {
+			t.Errorf("parseTeamID(%q) = %q, want %q", out, got, want)
+		}
+	}
+}
+
+func TestReadTeamIDUnsignedBundle(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "Unsigned.app")
+	if err := os.MkdirAll(filepath.Join(bundle, "Contents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTeamID(t.Context(), bundle); got != "" {
+		t.Errorf("readTeamID(unsigned) = %q, want empty", got)
+	}
+}
+
+// A shared Group Container kept because the bundle failed must never get a
+// follow-up command: the fix script would then remove what Clean itself
+// refuses to.
+func TestCleanKeptSharedContainerGetsNoFollowUpCommand(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: no path is unwritable")
+	}
+
+	home := t.TempDir()
+	appRoot := filepath.Join(home, "Applications")
+	bundle := createTestApp(t, appRoot, "Acme Editor.app", "com.acme.editor")
+	group := createDir(t, filepath.Join(home, "Library"), "Group Containers", "group.com.acme.editor")
+
+	c := newTestUninstaller(home, AppTarget{BundlePath: bundle, BundleID: "com.acme.editor", Name: "Acme Editor"})
+	c.SetProcessChecker(&fakeProcessChecker{running: false})
+
+	scanned, err := c.Scan(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("Scan() error: %v", err)
+	}
+	if err := os.Chmod(appRoot, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(appRoot, 0o755) })
+
+	result, err := c.Clean(t.Context(), scanned.Entries, false, nil)
+	if err != nil {
+		t.Fatalf("Clean() error: %v", err)
+	}
+
+	found := false
+	for _, e := range result.Errors {
+		var kept *PreservedError
+		if !errors.As(e, &kept) || kept.Path != group {
+			continue
+		}
+		found = true
+		if kept.Command != "" {
+			t.Errorf("shared container got Command %q, want none", kept.Command)
+		}
+		if !strings.Contains(e.Error(), "shared with other applications") {
+			t.Errorf("error = %q, want it to say the container is shared", e)
+		}
+	}
+	if !found {
+		t.Fatalf("Errors = %v, want a *PreservedError for %q", result.Errors, group)
+	}
+	if _, err := os.Stat(group); err != nil {
+		t.Errorf("the shared container must still be on disk: %v", err)
 	}
 }

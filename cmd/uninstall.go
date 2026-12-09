@@ -45,6 +45,9 @@ $ tidymymac uninstall Foo --execute --output json
 # Widen the removal to entries that need a human look too
 $ tidymymac uninstall Foo --execute --output json --min-confidence review
 
+# Remove an App Store app (owned by root), asking for your password
+$ tidymymac uninstall Foo --execute --output json --prompt-sudo
+
 # Match by bundle identifier instead of display name
 $ tidymymac uninstall com.acme.foo --output json
 `,
@@ -123,7 +126,8 @@ $ tidymymac uninstall com.acme.foo --output json
 		au := cleaner.NewAppUninstaller(target)
 		registry.Register(au)
 
-		return runUninstallNonInteractive(ctx, registry, au, minConfidence, detailed, output)
+		promptSudo, _ := cmd.Flags().GetBool("prompt-sudo")
+		return runUninstallNonInteractive(ctx, registry, au, minConfidence, detailed, output, promptSudo)
 	},
 	SilenceUsage: true,
 }
@@ -133,6 +137,7 @@ func init() {
 	uninstallCmd.Flags().StringP("output", "o", "", "output format for results: json (omit to open the interactive TUI instead)")
 	uninstallCmd.Flags().Bool("detailed", false, "include individual file paths in the result (only applies with --output json)")
 	uninstallCmd.Flags().Bool("list", false, "list installed applications TidyMyMac can uninstall, instead of scanning/cleaning one")
+	uninstallCmd.Flags().Bool("prompt-sudo", false, "with --output json and --execute, ask for your administrator password to remove an application bundle owned by root (App Store apps)")
 	uninstallCmd.Flags().String("min-confidence", "safe", "lowest confidence band to remove: safe, review, or caution (default: safe)")
 }
 

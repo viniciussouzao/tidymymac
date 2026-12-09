@@ -65,6 +65,10 @@ type ItemError struct {
 	// finish the job, set only when the error carries one -- see
 	// cleaner.PermissionFixError.
 	Command string `json:"command,omitempty"`
+	// Kept marks an item the cleaner deliberately left in place rather than
+	// failed to remove (cleaner.PreservedError). Its Command, when set, only
+	// finishes the job after the category's bundle command has succeeded.
+	Kept bool `json:"kept,omitempty"`
 }
 
 // MaxPartialErrorDetails bounds CleanCategoryResult.PartialErrorDetails.
@@ -94,6 +98,11 @@ func itemErrors(errs []error) (details []ItemError, truncated bool) {
 		var fixErr *cleaner.PermissionFixError
 		if errors.As(err, &fixErr) {
 			details = append(details, ItemError{Path: fixErr.Path, Reason: err.Error(), Command: fixErr.Command})
+			continue
+		}
+		var kept *cleaner.PreservedError
+		if errors.As(err, &kept) {
+			details = append(details, ItemError{Path: kept.Path, Reason: err.Error(), Command: kept.Command, Kept: true})
 			continue
 		}
 		if pathErr, ok := err.(*fs.PathError); ok {

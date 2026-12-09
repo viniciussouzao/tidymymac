@@ -320,3 +320,53 @@ func TestSummary_SkippedRenderingUnaffectedByBreakdown(t *testing.T) {
 		t.Errorf("Skipped category must not also render the excluded breakdown suffix:\n%s", view)
 	}
 }
+
+// A bundle the app could not remove keeps its leftovers on purpose: those are
+// counted as kept rather than as errors, and the fix script removes them only
+// after the bundle's own command.
+func TestSummarySeparatesKeptItemsAndOrdersFollowUps(t *testing.T) {
+	keptFirst := &cleaner.PreservedError{Path: "/L/Containers/a", Command: "rm -rf '/L/Containers/a'", Err: errors.New("preserving /L/Containers/a: kept")}
+	shared := &cleaner.PreservedError{Path: "/L/Group Containers/g", Err: errors.New("refusing to remove /L/Group Containers/g: it is shared with other applications")}
+	bundle := &cleaner.PermissionFixError{Path: "/Applications/Foo.app", Command: "sudo rm -rf '/Applications/Foo.app'", Err: fs.ErrPermission}
+	keptLater := &cleaner.PreservedError{Path: "/L/Containers/b", Command: "rm -rf '/L/Containers/b'", Err: errors.New("preserving /L/Containers/b: kept")}
+
+	summary := NewSummary([]*cleaner.CleanResult{
+		{Category: cleaner.CategoryAppUninstall, Errors: []error{keptFirst, bundle, shared, keptLater}},
+	}, false, nil)
+
+	if summary.ErrorCount != 1 || summary.KeptCount != 3 {
+		t.Errorf("ErrorCount = %d, KeptCount = %d, want 1 and 3", summary.ErrorCount, summary.KeptCount)
+	}
+
+	got := summary.PendingCommands()
+	want := []string{bundle.Command, keptFirst.Command, keptLater.Command}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("PendingCommands() = %q, want %q (bundle first)", got, want)
+	}
+
+	view := ansi.Strip(summary.View())
+	for _, s := range []string{"(1 error, 3 kept)", "1 error occurred", "3 selected items kept on purpose", "1 item needs manual removal", "also removes the 2 items kept"} {
+		if !strings.Contains(view, s) {
+			t.Errorf("view is missing %q:\n%s", s, view)
+		}
+	}
+	if strings.Contains(view, "4 errors") {
+		t.Errorf("kept items must not be counted as errors:\n%s", view)
+	}
+}
+
+// Without a bundle command to run first, a follow-up would wipe the data of
+// an app that stays installed, so none is offered.
+func TestSummaryPendingCommandsNeverFollowUpsAlone(t *testing.T) {
+	kept := &cleaner.PreservedError{Path: "/L/Containers/a", Command: "rm -rf '/L/Containers/a'", Err: errors.New("preserving")}
+	summary := NewSummary([]*cleaner.CleanResult{
+		{Category: cleaner.CategoryAppUninstall, Errors: []error{kept}},
+	}, false, nil)
+
+	if got := summary.PendingCommands(); len(got) != 0 {
+		t.Errorf("PendingCommands() = %v, want none", got)
+	}
+	if view := summary.View(); strings.Contains(view, "fix script") {
+		t.Errorf("view must not offer a fix script:\n%s", view)
+	}
+}

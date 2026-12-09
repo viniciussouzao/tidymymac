@@ -14,6 +14,7 @@ import (
 
 	"github.com/viniciussouzao/tidymymac/internal/cleaner"
 	"github.com/viniciussouzao/tidymymac/internal/commands"
+	"github.com/viniciussouzao/tidymymac/internal/elevate"
 	"github.com/viniciussouzao/tidymymac/internal/tui/styles"
 	"github.com/viniciussouzao/tidymymac/pkg/utils"
 )
@@ -169,7 +170,7 @@ func uninstallScanAndFilter(ctx context.Context, registry *cleaner.Registry, exp
 // runUninstallNonInteractive is the --output json entry point: scan, filter
 // by confidence, prepare, and (when --execute is set) clean -- entirely
 // non-interactive, mirroring runCleanNonInteractive's shape in cmd/clean.go.
-func runUninstallNonInteractive(ctx context.Context, registry *cleaner.Registry, target uninstallRunningChecker, minConfidence string, detailed bool, output string) error {
+func runUninstallNonInteractive(ctx context.Context, registry *cleaner.Registry, target uninstallRunningChecker, minConfidence string, detailed bool, output string, promptSudo bool) error {
 	warnIfTargetRunning(ctx, target)
 
 	filtered, err := uninstallScanAndFilter(ctx, registry, target, minConfidence)
@@ -185,6 +186,8 @@ func runUninstallNonInteractive(ctx context.Context, registry *cleaner.Registry,
 	}
 
 	dryRun := !executeFlag
+	elevationWarnings := elevateUninstallBundle(ctx, target, prepared, dryRun, promptSudo)
+
 	opts := commands.CleanerOptions{
 		Detailed: detailed,
 		DryRun:   dryRun,
@@ -196,6 +199,7 @@ func runUninstallNonInteractive(ctx context.Context, registry *cleaner.Registry,
 	for _, cat := range filtered.Categories {
 		scanWarnings = append(scanWarnings, cat.Warnings...)
 	}
+	scanWarnings = append(scanWarnings, elevationWarnings...)
 	if len(scanWarnings) > 0 {
 		result.HasErrors = true
 	}
@@ -234,6 +238,64 @@ func runUninstallNonInteractive(ctx context.Context, registry *cleaner.Registry,
 	}
 	if result.HasErrors {
 		return fmt.Errorf("uninstall completed with errors")
+	}
+	return nil
+}
+
+// uninstallBundleElevator is the part of *cleaner.AppUninstaller that
+// removing a root-owned bundle with elevated privileges needs. It is a
+// separate, optional interface so the test doubles of uninstallRunningChecker
+// keep working without it.
+type uninstallBundleElevator interface {
+	BundleRemovalNeedsElevation(ctx context.Context, entries []cleaner.FileEntry) (cleaner.FileEntry, bool)
+	SetBundleElevation(enabled bool)
+}
+
+// elevateUninstallBundle removes a selected, root-owned bundle through the
+// elevated helper's app-bundle job, before the ordinary (unprivileged) clean
+// runs. That clean then finds the bundle gone and removes the leftovers; if
+// the elevation was not possible or failed, the bundle is still there and
+// the clean keeps the leftovers, exactly as without elevation. Only the
+// bundle ever crosses the privilege boundary.
+//
+// Like `clean --output json`, it never prompts unless asked to: without
+// --prompt-sudo, or without a terminal to prompt on, the run proceeds as
+// before (the bundle is reported with its fix command) plus a warning saying
+// how to let tidymymac do it. The returned warnings join the run's
+// scan_warnings.
+func elevateUninstallBundle(ctx context.Context, target uninstallRunningChecker, prepared commands.PreparedScanResult, dryRun, promptSudo bool) []string {
+	elevator, ok := target.(uninstallBundleElevator)
+	if !ok {
+		return nil
+	}
+	var entries []cleaner.FileEntry
+	for _, category := range prepared.Result.Categories {
+		if category.Category == cleaner.CategoryAppUninstall {
+			entries = append(entries, category.Files...)
+		}
+	}
+	bundle, needs := elevator.BundleRemovalNeedsElevation(ctx, entries)
+	if !needs {
+		return nil
+	}
+	path := utils.SanitizeForTerminal(bundle.Path)
+
+	canPrompt := promptSudo && controllingTerminalAvailable() && stderrIsTerminal()
+	// Only a run that will really prompt may preview the bundle as removable.
+	elevator.SetBundleElevation(canPrompt)
+	switch {
+	case !promptSudo:
+		return []string{fmt.Sprintf("%s belongs to root: pass --prompt-sudo to have tidymymac remove it with your administrator password", path)}
+	case !canPrompt:
+		return []string{fmt.Sprintf("%s belongs to root, but no controlling terminal with terminal stderr is available to prompt for a sudo password", path)}
+	case dryRun:
+		return nil
+	}
+
+	fmt.Fprintf(os.Stderr, "%s belongs to root. tidymymac needs your administrator password to remove it; only this application bundle is removed with elevated privileges.\n", path)
+	result, err := invokeElevated(ctx, elevate.NewAppBundlePlan(target.Target(), false))
+	if removeErr := elevate.AppBundleRemoved(result, err); removeErr != nil {
+		return []string{fmt.Sprintf("could not remove %s with elevated privileges: %v", path, removeErr)}
 	}
 	return nil
 }

@@ -215,6 +215,10 @@ tidymymac uninstall Caffeine --execute --output json
 # shared with other applications, e.g. Group Containers)
 tidymymac uninstall Caffeine --execute --output json --min-confidence review
 
+# Remove an App Store app (its bundle belongs to root): asks for your
+# administrator password, and only the .app bundle is removed with it
+tidymymac uninstall Caffeine --execute --output json --prompt-sudo
+
 # Match by bundle identifier instead of display name
 tidymymac uninstall net.domzilla.caffeine --output json
 
@@ -229,6 +233,13 @@ leftovers. If another copy exists or discovery fails, those files are preserved.
 The TUI shows the reason during scanning; JSON includes `scan_warnings` and
 sets `result.has_errors` to `true` for an incomplete scan, with a nonzero exit
 status. The selected app bundle can still be removed if its safety checks pass.
+
+An app installed from the App Store belongs to root. The interactive uninstall
+asks for your administrator password (sudo's own prompt) to remove just that
+`.app` bundle, then removes the leftovers in `~/Library` as you; with
+`--output json`, pass `--prompt-sudo` to allow the prompt. If you decline, the
+bundle and its leftovers are kept, and the summary offers a script with the
+exact commands instead.
 
 #### `profile` — bundle categories and project paths
 

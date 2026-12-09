@@ -108,3 +108,20 @@ func TestItemErrors_PlainPathErrorUnaffected(t *testing.T) {
 		t.Fatalf("test setup: err should be a permission error")
 	}
 }
+
+func TestItemErrors_PreservedErrorIsMarkedKept(t *testing.T) {
+	kept := &cleaner.PreservedError{
+		Path:    "/Users/me/Library/Containers/com.acme.editor",
+		Command: "rm -rf '/Users/me/Library/Containers/com.acme.editor'",
+		Err:     errors.New("preserving /Users/me/Library/Containers/com.acme.editor: Acme could not be removed"),
+	}
+
+	details, _ := itemErrors([]error{kept})
+	if len(details) != 1 {
+		t.Fatalf("details = %+v, want one", details)
+	}
+	got := details[0]
+	if !got.Kept || got.Path != kept.Path || got.Command != kept.Command || got.Reason != kept.Error() {
+		t.Errorf("detail = %+v, want kept with path, command and the full message", got)
+	}
+}

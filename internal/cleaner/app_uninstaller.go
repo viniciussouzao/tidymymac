@@ -35,12 +35,33 @@ type PermissionFixError struct {
 
 func (e *PermissionFixError) Error() string {
 	return fmt.Sprintf(
-		"removing %s requires elevated permissions, not supported yet -- run `%s` manually, or drag it to Trash: %v",
+		"removing %s requires elevated permissions -- uninstall it interactively (or with --prompt-sudo) to be asked for your administrator password, or run `%s` manually: %v",
 		e.Path, e.Command, e.Err,
 	)
 }
 
 func (e *PermissionFixError) Unwrap() error { return e.Err }
+
+// PreservedError marks a selected leftover that Clean deliberately kept
+// rather than failed to remove: the app's bundle could not be removed (so
+// wiping its data would only reset an app that stays installed), another
+// installation shares the data, or the data is shared with other apps. It is
+// reported alongside the real errors so nothing disappears silently, but
+// callers can tell the two apart with errors.As and present it as "kept".
+//
+// Command is set only when the item was kept because the bundle needs a
+// PermissionFixError's elevated removal: it finishes the uninstall once that
+// command has succeeded, and must never run before it (see the TUI's fix
+// script, which runs bundle commands first and stops at the first failure).
+type PreservedError struct {
+	Path    string
+	Command string
+	Err     error
+}
+
+func (e *PreservedError) Error() string { return e.Err.Error() }
+
+func (e *PreservedError) Unwrap() error { return e.Err }
 
 // AppTarget identifies a single installed application that the user asked to
 // uninstall. It is resolved before the cleaner is built (see
@@ -75,6 +96,16 @@ type AppUninstaller struct {
 	// nil means "match by file name only"; NewAppUninstaller wires the real
 	// reader, and tests leave it nil unless they exercise it.
 	bundleNamesReader func(ctx context.Context, infoPlistPath string) []string
+	// teamIDReader returns the Team Identifier the bundle is signed with
+	// ("S8EX82NJP6"), or "" when it is unsigned, ad-hoc signed, or unreadable.
+	// Sandboxed apps file their App Group and some helper containers under
+	// "<TeamID>.<identifier>". nil means "no Team ID prefix is recognized";
+	// NewAppUninstaller wires the real reader, and tests leave it nil unless
+	// they exercise it.
+	teamIDReader func(ctx context.Context, bundlePath string) string
+	// bundleElevation: the caller removes a root-owned bundle through the
+	// elevated helper before an executing Clean (see SetBundleElevation).
+	bundleElevation bool
 
 	// confidenceMu guards confidenceIndex. Scan publishes a whole new map while
 	// a review screen may be calling ExplainCandidate concurrently, so the field
@@ -107,6 +138,7 @@ func NewAppUninstaller(target AppTarget) *AppUninstaller {
 			return DiscoverInstalledApps(ctx, nil, nil)
 		},
 		bundleNamesReader: readBundleNames,
+		teamIDReader:      readTeamID,
 		processChecker:    safety.NewProcessChecker(),
 	}
 }
@@ -126,6 +158,42 @@ func readBundleNames(ctx context.Context, infoPlistPath string) []string {
 		}
 	}
 	return names
+}
+
+// readTeamID reads the Team Identifier from the bundle's code signature
+// through codesign, which prints "TeamIdentifier=<id>" on stderr. Anything
+// that is not a well-formed Team ID ("not set" for Apple's own and ad-hoc
+// signed apps, a codesign failure for unsigned ones) yields "".
+func readTeamID(ctx context.Context, bundlePath string) string {
+	// codesign exits non-zero for an unsigned bundle; its output is then
+	// parsed all the same and simply holds no TeamIdentifier line.
+	out, _ := exec.CommandContext(ctx, "codesign", "-dv", "--verbose=1", bundlePath).CombinedOutput()
+	return parseTeamID(string(out))
+}
+
+// parseTeamID extracts a well-formed Team Identifier from codesign -dv output.
+func parseTeamID(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		id, ok := strings.CutPrefix(strings.TrimSpace(line), "TeamIdentifier=")
+		if ok && isTeamID(id) {
+			return id
+		}
+	}
+	return ""
+}
+
+// isTeamID reports whether s has the shape of an Apple Team Identifier: ten
+// characters, uppercase letters and digits only.
+func isTeamID(s string) bool {
+	if len(s) != 10 {
+		return false
+	}
+	for _, r := range s {
+		if (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 // SetProcessChecker overrides the running-process guard. It exists so callers
@@ -154,11 +222,13 @@ func (c *AppUninstaller) Description() string {
 	return fmt.Sprintf("Application bundle and leftover files belonging to %s", c.target.Name)
 }
 
-// RequiresSudo is false on purpose: this cleaner never elevates. Everything
-// under ~/Library belongs to the user, and so does a bundle installed in
-// ~/Applications. A bundle in /Applications owned by root is the one case that
-// cannot be removed, and it is reported as a per-entry error rather than
-// escalating privileges for the whole run.
+// RequiresSudo is false on purpose: this cleaner never runs as root.
+// Everything under ~/Library belongs to the user, and so does a bundle
+// installed in ~/Applications. A bundle in /Applications owned by root is the
+// one case this process cannot remove: interactive callers remove just that
+// bundle through the elevated helper's narrow app-bundle job before Clean
+// runs (see app_uninstaller_elevation.go); otherwise it is reported as a
+// per-entry PermissionFixError rather than escalating the whole run.
 func (c *AppUninstaller) RequiresSudo() bool { return false }
 
 // targetLabel is the human-readable name used in skip reasons and errors.
@@ -480,6 +550,10 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 	// choice, and is honored.
 	bundleIdx := c.bundleEntryIndex(entries)
 	var bundleBlocked error
+	// bundleNeedsFix: the bundle failed with a PermissionFixError, so the
+	// user is handed a command that removes it; the leftovers kept because of
+	// it then get their own follow-up command to finish the uninstall.
+	bundleNeedsFix := false
 	if bundleIdx >= 0 {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -488,11 +562,20 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 		// The preflight is read-only, so it runs in a dry run as well: the
 		// preview must not promise a removal the real run will refuse.
 		err := checkBundleRemovable(ctx, entry)
+		// The preview mirrors what an executing run will do: when the caller
+		// removes a root-owned bundle through the elevated helper first (see
+		// SetBundleElevation), lacking the permission here is not a failure.
+		if err != nil && dryRun && c.bundleElevation && errors.Is(err, syscall.EACCES) {
+			err = nil
+		}
 		if err == nil && !dryRun {
 			err = removeEntry(entry)
 		}
 		if err != nil {
-			result.Errors = append(result.Errors, c.describeRemovalError(entry, err))
+			described := c.describeRemovalError(entry, err)
+			var fixErr *PermissionFixError
+			bundleNeedsFix = errors.As(described, &fixErr)
+			result.Errors = append(result.Errors, described)
 			bundleBlocked = fmt.Errorf("%s could not be removed, so its support files were kept to avoid resetting an app that is still installed", c.targetLabel())
 		} else {
 			result.FilesDeleted++
@@ -508,15 +591,6 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if bundleBlocked != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("preserving %s: %w", entry.Path, bundleBlocked))
-			continue
-		}
-		if leftoversBlocked != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("preserving %s: %w", entry.Path, leftoversBlocked))
-			continue
-		}
-
 		// Defense in depth. Shared data (a Group Container used by more than one
 		// app) always scores as Caution, but that verdict is only advice: the
 		// CLI and the review screen are expected to filter it out long before
@@ -529,10 +603,33 @@ func (c *AppUninstaller) Clean(ctx context.Context, entries []FileEntry, dryRun 
 		// this scan (a caller-supplied path, or a call made before Scan), and
 		// this cleaner has no evidence to judge it with, so it is left to the
 		// caller's own vetting rather than blocked on a guess.
+		//
+		// This check comes before the bundle-blocked one below on purpose: the
+		// follow-up command attached there removes the item without any of
+		// these checks, so a shared item must never get one.
 		if confidence, known := c.lookupConfidence(entry.Path); known && confidence.Shared {
-			result.Errors = append(result.Errors, fmt.Errorf(
-				"refusing to remove %s: it is shared with other applications", entry.Path,
-			))
+			result.Errors = append(result.Errors, &PreservedError{
+				Path: entry.Path,
+				Err:  fmt.Errorf("refusing to remove %s: it is shared with other applications", entry.Path),
+			})
+			continue
+		}
+		if bundleBlocked != nil {
+			preserved := &PreservedError{
+				Path: entry.Path,
+				Err:  fmt.Errorf("preserving %s: %w", entry.Path, bundleBlocked),
+			}
+			if bundleNeedsFix {
+				preserved.Command = removeCommand(entry.Path)
+			}
+			result.Errors = append(result.Errors, preserved)
+			continue
+		}
+		if leftoversBlocked != nil {
+			result.Errors = append(result.Errors, &PreservedError{
+				Path: entry.Path,
+				Err:  fmt.Errorf("preserving %s: %w", entry.Path, leftoversBlocked),
+			})
 			continue
 		}
 
@@ -693,7 +790,13 @@ func (c *AppUninstaller) describeRemovalError(entry FileEntry, err error) error 
 // is a no-op on a plain file and -f silences the "no such file" case if the
 // user has already removed it by hand between runs.
 func sudoRemoveCommand(path string) string {
-	return "sudo rm -rf " + shellQuote(path)
+	return "sudo " + removeCommand(path)
+}
+
+// removeCommand is the unprivileged removal of a leftover in the user's own
+// Library, attached to a PreservedError once its bundle has a fix command.
+func removeCommand(path string) string {
+	return "rm -rf " + shellQuote(path)
 }
 
 // shellQuote wraps path in single quotes for safe use in a generated shell

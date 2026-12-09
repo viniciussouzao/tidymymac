@@ -301,7 +301,7 @@ func TestUninstall_DefaultSafeConfidence_ExcludesRelatedAppLeftovers(t *testing.
 	ctx := context.Background()
 
 	stop := captureStdout(t)
-	err := runUninstallNonInteractive(ctx, fx.registry, fx.explainer, "safe", true, "json")
+	err := runUninstallNonInteractive(ctx, fx.registry, fx.explainer, "safe", true, "json", false)
 	raw := stop()
 	if err != nil {
 		t.Fatalf("runUninstallNonInteractive() (dry-run) error: %v\noutput: %s", err, raw)
@@ -338,7 +338,7 @@ func TestUninstall_Execute_DefaultSafeConfidence_NeverDeletesHelperLeftovers(t *
 	withExecuteFlag(t, true)
 
 	stop := captureStdout(t)
-	err := runUninstallNonInteractive(ctx, fx.registry, fx.explainer, "safe", true, "json")
+	err := runUninstallNonInteractive(ctx, fx.registry, fx.explainer, "safe", true, "json", false)
 	raw := stop()
 	if err != nil {
 		t.Fatalf("runUninstallNonInteractive() (execute) error: %v\noutput: %s", err, raw)
@@ -374,7 +374,7 @@ func TestUninstall_MinConfidenceReview_IncludesRelatedAppLeftovers(t *testing.T)
 	ctx := context.Background()
 
 	stop := captureStdout(t)
-	err := runUninstallNonInteractive(ctx, fx.registry, fx.explainer, "review", true, "json")
+	err := runUninstallNonInteractive(ctx, fx.registry, fx.explainer, "review", true, "json", false)
 	raw := stop()
 	if err != nil {
 		t.Fatalf("runUninstallNonInteractive() error: %v\noutput: %s", err, raw)
@@ -810,7 +810,7 @@ func TestUninstallJSONPreservesScanWarnings(t *testing.T) {
 	})
 	withExecuteFlag(t, false)
 	stop := captureStdout(t)
-	err := runUninstallNonInteractive(t.Context(), registry, f, "safe", true, "json")
+	err := runUninstallNonInteractive(t.Context(), registry, f, "safe", true, "json", false)
 	out := decodeCleanOutput(t, stop())
 	if err == nil || !out.Result.HasErrors || len(out.ScanWarnings) != 1 {
 		t.Fatalf("partial scan was not reported: output=%+v err=%v", out, err)
@@ -828,7 +828,7 @@ func TestRunUninstallNonInteractive_Skipped_Execute_FailsExitCode(t *testing.T) 
 	withExecuteFlag(t, true)
 
 	stop := captureStdout(t)
-	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json")
+	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json", false)
 	raw := stop()
 
 	if err == nil {
@@ -865,7 +865,7 @@ func TestRunUninstallNonInteractive_Skipped_DryRun_DoesNotFail(t *testing.T) {
 	withExecuteFlag(t, false)
 
 	stop := captureStdout(t)
-	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json")
+	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json", false)
 	raw := stop()
 
 	if err != nil {
@@ -894,7 +894,7 @@ func TestRunUninstallNonInteractive_TargetRunning_WarnsBeforePipeline(t *testing
 
 	stopOut := captureStdout(t)
 	stopErr := captureStderr(t)
-	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json")
+	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json", false)
 	rawOut := stopOut()
 	rawErr := stopErr()
 
@@ -914,7 +914,7 @@ func TestRunUninstallNonInteractive_TargetNotRunning_NoWarning(t *testing.T) {
 
 	stopOut := captureStdout(t)
 	stopErr := captureStderr(t)
-	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json")
+	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json", false)
 	_ = stopOut()
 	rawErr := stopErr()
 
@@ -938,7 +938,7 @@ func TestRunUninstallNonInteractive_TargetRunningCheckFails_WarnsNotFatal(t *tes
 
 	stopOut := captureStdout(t)
 	stopErr := captureStderr(t)
-	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json")
+	err := runUninstallNonInteractive(context.Background(), registry, f, "safe", true, "json", false)
 	_ = stopOut()
 	rawErr := stopErr()
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -479,7 +480,7 @@ func TestPlanAndResultJSONRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal plan: %v", err)
 	}
-	if !strings.Contains(string(data), `"version":1`) || !strings.Contains(string(data), `"dry_run":true`) {
+	if !strings.Contains(string(data), fmt.Sprintf(`"version":%d`, PlanSchemaVersion)) || !strings.Contains(string(data), `"dry_run":true`) {
 		t.Fatalf("plan JSON = %s, want snake_case version/dry_run fields", data)
 	}
 

@@ -71,10 +71,14 @@ func rootExecuteDeprecationWarning(cmd *cobra.Command) string {
 // here rather than orphaning a process that keeps deleting.
 func Execute() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Cobra would print the error too ("Error: ..."), and so would this
+	// function, so every failure used to appear twice. Execute is the single
+	// place that reports it.
+	rootCmd.SilenceErrors = true
 	err := rootCmd.ExecuteContext(ctx)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }

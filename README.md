@@ -205,6 +205,54 @@ tidymymac clean --output json
 tidymymac clean --execute --output json --prompt-sudo
 ```
 
+#### `uninstall` — Smart Uninstall (remove one app + its leftovers)
+
+Removes an application's `.app` bundle plus the support files, caches and preferences it
+scattered under `~/Library`, scored by how confident TidyMyMac is that each item actually
+belongs to it. Dry-run by default; destructive only with `--execute`, same as `clean`.
+Without `--output`, it opens an interactive app picker and review screen. Use
+`--output json` for machine-readable output.
+
+```bash
+# List every third-party application TidyMyMac can discover
+tidymymac uninstall --list
+
+# Preview removing an app by name (dry-run, machine-readable)
+tidymymac uninstall Caffeine --output json
+
+# Actually remove it, but only the entries TidyMyMac is fully confident about
+tidymymac uninstall Caffeine --execute --output json
+
+# Widen the removal to entries that need a human look too (still excludes data
+# shared with other applications, e.g. Group Containers)
+tidymymac uninstall Caffeine --execute --output json --min-confidence review
+
+# Remove an App Store app (its bundle belongs to root): asks for your
+# administrator password, and only the .app bundle is removed with it
+tidymymac uninstall Caffeine --execute --output json --prompt-sudo
+
+# Match by bundle identifier instead of display name
+tidymymac uninstall net.domzilla.caffeine --output json
+
+# If the same bundle identifier is installed in more than one location,
+# choose the exact installation path shown by --list. Its shared Library
+# leftovers stay in place while another copy remains.
+tidymymac uninstall /Applications/Caffeine.app --output json
+```
+
+Other installations are checked during scanning and again before deleting
+leftovers. If another copy exists or discovery fails, those files are preserved.
+The TUI shows the reason during scanning; JSON includes `scan_warnings` and
+sets `result.has_errors` to `true` for an incomplete scan, with a nonzero exit
+status. The selected app bundle can still be removed if its safety checks pass.
+
+An app installed from the App Store belongs to root. The interactive uninstall
+asks for your administrator password (sudo's own prompt) to remove just that
+`.app` bundle, then removes the leftovers in `~/Library` as you; with
+`--output json`, pass `--prompt-sudo` to allow the prompt. If you decline, the
+bundle and its leftovers are kept, and the summary offers a script with the
+exact commands instead.
+
 #### `profile` — bundle categories and project paths
 
 A profile groups the categories you clean together with project directories to sweep for

@@ -18,9 +18,11 @@ import (
 	"github.com/viniciussouzao/tidymymac/internal/config"
 	"github.com/viniciussouzao/tidymymac/internal/elevate"
 	"github.com/viniciussouzao/tidymymac/internal/history"
+	"github.com/viniciussouzao/tidymymac/internal/scriptgen"
 	"github.com/viniciussouzao/tidymymac/internal/tui/screens"
 	"github.com/viniciussouzao/tidymymac/internal/tui/styles"
 	"github.com/viniciussouzao/tidymymac/pkg/sysinfo"
+	"github.com/viniciussouzao/tidymymac/pkg/utils"
 )
 
 type screen int
@@ -31,12 +33,16 @@ const (
 	screenReview
 	screenCleaning
 	screenSummary
+	screenAppPicker
 )
 
 type scanCompleteMsg struct {
 	category cleaner.Category
 	result   *cleaner.ScanResult
 	err      error
+	// generation identifies the Smart Uninstall selection that started this
+	// scan. Zero is reserved for ordinary dashboard scans.
+	generation uint64
 }
 
 type cleanCompleteMsg struct {
@@ -51,6 +57,17 @@ type cleanProgressMsg struct {
 
 type healthInfoMsg struct {
 	info sysinfo.Info
+}
+
+// targetRunningMsg carries the outcome of checkTargetRunningCmd, dispatched
+// once the Smart Uninstall review screen is built (see updateScanning). See
+// cleaner.AppUninstaller.TargetIsRunning's own doc comment for why this
+// side-channel exists, and warnIfTargetRunning in cmd/uninstall_output.go for
+// the CLI's equivalent, earlier check.
+type targetRunningMsg struct {
+	running    bool
+	err        error
+	generation uint64
 }
 
 // elevateCompleteMsg carries the outcome of a single elevate.Invoke call
@@ -110,6 +127,34 @@ type App struct {
 	reviewScr   screens.ReviewModel
 	reviewBuilt bool // true once review is built for the current scan; prevents state reset on esc+enter
 
+	// appPickerScr is only populated/used by the Smart Uninstall flow (see
+	// NewUninstallApp): the single-select list of discovered third-party
+	// applications the user chooses one target from.
+	appPickerScr screens.AppPickerModel
+
+	// uninstallFlow is true for an App built via NewUninstallApp, false for
+	// the ordinary multi-category NewApp flow. It exists because the two
+	// flows share every screen from screenScanning onward but disagree on
+	// what "back to the start" means: screenDashboard for the ordinary flow,
+	// screenAppPicker (there is no dashboard in this flow) for Smart
+	// Uninstall. See updateScanning's Back case and updateSummary's Confirm
+	// case, the two places that would otherwise route back to a
+	// screenDashboard this flow never initializes.
+	uninstallFlow bool
+
+	// uninstallMinConfidence is the --min-confidence the user passed to
+	// `tidymymac uninstall`. It decides which entries the review screen
+	// pre-selects (see ReviewModel.ApplyMinConfidence); the user can still
+	// toggle any entry by hand. Only meaningful when uninstallFlow is true.
+	uninstallMinConfidence cleaner.ConfidenceBand
+
+	// Smart Uninstall replaces its single cleaner whenever the user chooses a
+	// different app. Keep the child context and a monotonic generation so a
+	// result from an abandoned selection cannot finish the new scan.
+	uninstallScanCtx        context.Context
+	uninstallScanCancel     context.CancelFunc
+	uninstallScanGeneration uint64
+
 	// reviewScanResults is the exact scan snapshot the review screen was
 	// built from. Cleaning (and, through it, the elevate.Plan sent to root)
 	// must be built from this same snapshot rather than a fresh call to
@@ -152,6 +197,12 @@ type App struct {
 	// pendingElevation is non-nil while an elevation attempt's direct legs
 	// are still cleaning asynchronously. See pendingElevationState.
 	pendingElevation *pendingElevationState
+
+	// bundleElevationErr holds why the Smart Uninstall flow's elevated
+	// removal of a root-owned bundle failed (nil when it succeeded or was
+	// never needed). It is attached to that category's result once its
+	// ordinary clean completes. See startBundleElevation.
+	bundleElevationErr error
 
 	// revalidating is true while a revalidateCmd dispatched from updateReview
 	// is in flight, so a second enter press can't dispatch another one
@@ -213,30 +264,144 @@ func NewApp(parent context.Context, execute bool, cfg *config.Config) App {
 	}
 }
 
-// Init is the initial command that runs when the TUI starts. It can be used to kick off any setup tasks or initial scans.
-func (a App) Init() tea.Cmd {
-	cmds := []tea.Cmd{
-		a.spinner.Tick,
-		gatherHealthInfoCmd(a.ctx),
+// NewUninstallApp initializes the TUI application for the Smart Uninstall
+// flow (`tidymymac uninstall` with no --output, i.e. interactive). It mirrors
+// NewApp's construction pattern but roots the session on a single
+// cleaner.AppTarget instead of cfg's whole DefaultRegistry.
+//
+// Third-party applications are always discovered up front (regardless of
+// target), so screenAppPicker has something to show if the user backs out of
+// screenScanning or comes back around through screenSummary -- see
+// uninstallFlow's own doc comment. target == nil opens straight on
+// screenAppPicker so the user can choose one; target != nil skips the picker
+// and opens directly on screenScanning for that one target, exactly as if it
+// had just been selected from the picker (see startUninstallScan). Discovery
+// errors (e.g. a permission-denied subtree) are not fatal here, matching
+// `uninstall --list`'s own handling -- whatever apps were found before the
+// error is still a usable, if possibly incomplete, list.
+//
+// parent must be cmd.Context(), not context.Background(), for the same
+// reason documented on NewApp.
+func NewUninstallApp(parent context.Context, execute bool, cfg *config.Config, target *cleaner.AppTarget, minConfidence cleaner.ConfidenceBand) App {
+	s := spinner.New()
+	s.Spinner = spinner.Dot
+
+	ctx, cancel := context.WithCancel(parent)
+
+	apps, _ := cleaner.DiscoverInstalledApps(ctx, nil, nil)
+
+	a := App{
+		currentScreen:          screenAppPicker,
+		executeMode:            execute,
+		appPickerScr:           screens.NewAppPicker(apps),
+		uninstallFlow:          true,
+		uninstallMinConfidence: minConfidence,
+		registry:               cleaner.NewRegistry(),
+		scanResults:            make(map[cleaner.Category]*cleaner.ScanResult),
+		spinner:                s,
+		isElevated:             os.Geteuid() == 0,
+		ctx:                    ctx,
+		cancel:                 cancel,
+		cfg:                    cfg,
 	}
 
-	for _, c := range a.registry.All() {
-		a.dashboard.SetCategoryScanning(string(c.Category()))
-		cmds = append(cmds, scanCategoryCmd(a.ctx, c))
+	if target != nil {
+		a.startUninstallScan(*target)
 	}
 
-	a.scanning = true
-
-	return tea.Batch(cmds...)
+	return a
 }
 
-func scanCategoryCmd(ctx context.Context, c cleaner.Cleaner) tea.Cmd {
+// startUninstallScan builds a throwaway registry holding a single
+// AppUninstaller for target -- mirroring the exact pattern
+// cmd/uninstall.go's non-interactive path already uses -- and transitions to
+// screenScanning, reusing the same ScanningModel/scanCategoryCmd machinery
+// the ordinary dashboard-to-scanning transition uses (see updateDashboard).
+// Called both from NewUninstallApp (target supplied on the command line) and
+// from updateAppPicker (target chosen interactively from the picker list).
+func (a *App) startUninstallScan(target cleaner.AppTarget) {
+	if a.uninstallScanCancel != nil {
+		a.uninstallScanCancel()
+	}
+	a.uninstallScanGeneration++
+	a.uninstallScanCtx, a.uninstallScanCancel = context.WithCancel(a.ctx)
+
+	registry := cleaner.NewRegistry()
+	au := cleaner.NewAppUninstaller(target)
+	// The TUI can always prompt: a root-owned bundle is removed through the
+	// elevated helper right before cleaning (see startBundleElevation), so
+	// the dry-run preview shows it as removable rather than as a failure.
+	au.SetBundleElevation(true)
+	registry.Register(au)
+	a.registry = registry
+
+	a.scanningScr = screens.NewScanning([]string{string(cleaner.CategoryAppUninstall)}, registry)
+	a.scanningScr.SetSize(a.width, a.height)
+	a.reviewBuilt = false // a fresh target invalidates any previous review state
+	a.currentScreen = screenScanning
+}
+
+func (a *App) cancelUninstallScan() {
+	if a.uninstallScanCancel != nil {
+		a.uninstallScanCancel()
+		a.uninstallScanCancel = nil
+	}
+	// Any completion queued after cancellation belongs to no active target.
+	a.uninstallScanGeneration++
+}
+
+// Init is the initial command that runs when the TUI starts. It can be used to kick off any setup tasks or initial scans.
+//
+// screenScanning here means NewUninstallApp was given a target directly (see
+// startUninstallScan): the scan for that one throwaway-registry category
+// must be dispatched the same way Init would for any other flow, since
+// nothing else kicks it off. screenAppPicker needs no scan dispatch at all --
+// discovery already ran synchronously in NewUninstallApp -- so only the
+// spinner needs ticking. Every other starting screen falls through to the
+// ordinary dashboard-scan-everything behavior unchanged.
+func (a App) Init() tea.Cmd {
+	switch a.currentScreen {
+	case screenScanning:
+		cmds := []tea.Cmd{a.spinner.Tick, a.scanningScr.Spinner.Tick}
+		scanCtx := a.ctx
+		generation := uint64(0)
+		if a.uninstallFlow {
+			scanCtx = a.uninstallScanCtx
+			generation = a.uninstallScanGeneration
+		}
+		for _, c := range a.registry.All() {
+			cmds = append(cmds, scanCategoryCmd(scanCtx, c, generation))
+		}
+		return tea.Batch(cmds...)
+
+	case screenAppPicker:
+		return a.spinner.Tick
+
+	default:
+		cmds := []tea.Cmd{
+			a.spinner.Tick,
+			gatherHealthInfoCmd(a.ctx),
+		}
+
+		for _, c := range a.registry.All() {
+			a.dashboard.SetCategoryScanning(string(c.Category()))
+			cmds = append(cmds, scanCategoryCmd(a.ctx, c, 0))
+		}
+
+		a.scanning = true
+
+		return tea.Batch(cmds...)
+	}
+}
+
+func scanCategoryCmd(ctx context.Context, c cleaner.Cleaner, generation uint64) tea.Cmd {
 	return func() tea.Msg {
 		result, err := c.Scan(ctx, nil)
 		return scanCompleteMsg{
-			category: c.Category(),
-			result:   result,
-			err:      err,
+			category:   c.Category(),
+			result:     result,
+			err:        err,
+			generation: generation,
 		}
 	}
 }
@@ -244,6 +409,27 @@ func scanCategoryCmd(ctx context.Context, c cleaner.Cleaner) tea.Cmd {
 func gatherHealthInfoCmd(ctx context.Context) tea.Cmd {
 	return func() tea.Msg {
 		return healthInfoMsg{info: sysinfo.Gather(ctx)}
+	}
+}
+
+// targetRunningChecker is the subset of *cleaner.AppUninstaller that
+// checkTargetRunningCmd needs -- defined as an interface (mirroring
+// cmd/uninstall_output.go's uninstallRunningChecker) purely so tests in this
+// package can inject a fake without depending on the concrete type or
+// shelling out to the real `ps`-backed safety.ProcessChecker.
+type targetRunningChecker interface {
+	TargetIsRunning(ctx context.Context) (bool, error)
+}
+
+// checkTargetRunningCmd calls TargetIsRunning asynchronously. It shells out
+// to `ps` (via internal/safety), so running it inline inside Update would
+// block the whole event loop for however long that takes -- the same
+// reasoning scanCategoryCmd and every other tea.Cmd in this file already
+// follows.
+func checkTargetRunningCmd(ctx context.Context, checker targetRunningChecker, generation uint64) tea.Cmd {
+	return func() tea.Msg {
+		running, err := checker.TargetIsRunning(ctx)
+		return targetRunningMsg{running: running, err: err, generation: generation}
 	}
 }
 
@@ -257,6 +443,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.reviewScr.SetSize(msg.Width, msg.Height)
 		a.cleaningScr.SetSize(msg.Width, msg.Height)
 		a.summaryScr.SetSize(msg.Width, msg.Height)
+		a.appPickerScr.SetSize(msg.Width, msg.Height)
 		return a, nil
 
 	case spinner.TickMsg:
@@ -274,6 +461,14 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.dashboard.SetHealthInfo(msg.info)
 		return a, nil
 
+	case targetRunningMsg:
+		if msg.generation != 0 && msg.generation != a.uninstallScanGeneration {
+			return a, nil
+		}
+		a.reviewScr.TargetRunning = msg.running
+		a.reviewScr.TargetRunningCheckErr = msg.err
+		return a, nil
+
 	case cleanCompleteMsg:
 		return a.handleCleanComplete(msg)
 
@@ -282,6 +477,10 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case directCleanCompleteMsg:
 		return a.handleDirectCleanComplete(msg)
+
+	case bundleElevateCompleteMsg:
+		a.bundleElevationErr = msg.err
+		return a.startNextClean()
 
 	case revalidateCompleteMsg:
 		return a.handleRevalidateComplete(msg)
@@ -318,6 +517,8 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a.updateCleaning(msg)
 		case screenSummary:
 			return a.updateSummary(msg)
+		case screenAppPicker:
+			return a.updateAppPicker(msg)
 
 		}
 	}
@@ -326,6 +527,9 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a App) handleScanComplete(msg scanCompleteMsg) (tea.Model, tea.Cmd) {
+	if msg.generation != 0 && msg.generation != a.uninstallScanGeneration {
+		return a, nil
+	}
 	if msg.result != nil {
 		msg.result.Entries = a.cfg.Tag(msg.result.Entries)
 		a.scanResults[msg.category] = msg.result
@@ -349,6 +553,13 @@ func (a App) handleScanComplete(msg scanCompleteMsg) (tea.Model, tea.Cmd) {
 
 func (a App) handleCleanComplete(msg cleanCompleteMsg) (tea.Model, tea.Cmd) {
 	a.cleanMsgCh = nil
+	if msg.category == cleaner.CategoryAppUninstall && a.bundleElevationErr != nil && msg.result != nil {
+		// The clean itself reports the bundle it still found (and the
+		// leftovers it kept because of it); this says why the password step
+		// did not take care of it.
+		msg.result.Errors = append([]error{fmt.Errorf("removing the application with administrator privileges failed: %w", a.bundleElevationErr)}, msg.result.Errors...)
+		a.bundleElevationErr = nil
+	}
 	a.cleaningScr.UpdateCleanResult(msg.category, msg.result, msg.err)
 
 	if a.cleaningScr.Done {
@@ -789,6 +1000,75 @@ func (a App) handleDirectCleanComplete(msg directCleanCompleteMsg) (tea.Model, t
 	return a, elevateCmd(a.ctx, plan, direct)
 }
 
+// bundleElevateCompleteMsg carries the outcome of the Smart Uninstall flow's
+// elevated bundle removal: nil when the helper removed the bundle.
+type bundleElevateCompleteMsg struct {
+	err error
+}
+
+// startBundleElevation is the Smart Uninstall flow's password step. When the
+// user is executing and approved a bundle this process cannot remove (an App
+// Store app owned by root), it hands the terminal to sudo and removes that
+// one bundle through the elevated helper's app-bundle job -- nothing else
+// crosses the privilege boundary. The ordinary clean of the category then
+// runs unchanged: it finds the bundle gone and removes the leftovers as the
+// user, or, if the elevation was declined or failed, finds it still there and
+// keeps them. It returns nil when there is nothing to elevate.
+func (a App) startBundleElevation() tea.Cmd {
+	if !a.uninstallFlow || !a.executeMode {
+		return nil
+	}
+	c, ok := a.registry.Get(cleaner.CategoryAppUninstall)
+	if !ok {
+		return nil
+	}
+	au, ok := c.(*cleaner.AppUninstaller)
+	if !ok {
+		return nil
+	}
+	var entries []cleaner.FileEntry
+	for _, cat := range a.cleaningScr.Categories {
+		if cat.Category == cleaner.CategoryAppUninstall {
+			entries = append(entries, config.StripProtected(cat.Entries)...)
+		}
+	}
+	bundle, needs := au.BundleRemovalNeedsElevation(a.ctx, entries)
+	if !needs {
+		return nil
+	}
+	run := &bundleElevateRun{ctx: a.ctx, target: au.Target(), path: bundle.Path}
+	return tea.Exec(run, func(error) tea.Msg {
+		// run.err, not the callback's error: see elevateCmd.
+		return bundleElevateCompleteMsg{err: run.err}
+	})
+}
+
+// bundleElevateRun is the tea.Exec adapter for the app-bundle job, like
+// elevateRun is for sudo categories. It explains, right above sudo's own
+// branded prompt, why a password is being asked for.
+type bundleElevateRun struct {
+	ctx    context.Context
+	target cleaner.AppTarget
+	path   string
+	err    error
+}
+
+func (b *bundleElevateRun) SetStdin(io.Reader)  {}
+func (b *bundleElevateRun) SetStdout(io.Writer) {}
+func (b *bundleElevateRun) SetStderr(io.Writer) {}
+
+func (b *bundleElevateRun) Run() error {
+	fmt.Fprintf(os.Stderr, "\n%s belongs to root. tidymymac needs your administrator password to remove it;\nonly this application bundle is removed with elevated privileges.\n\n", utils.SanitizeForTerminal(b.path))
+	result, err := invokeBundleElevation(b.ctx, elevate.NewAppBundlePlan(b.target, false))
+	b.err = elevate.AppBundleRemoved(result, err)
+	return b.err
+}
+
+// invokeBundleElevation is elevate.Invoke behind a seam, so tests can fake
+// the outcome without a real sudo prompt. Production code must never
+// reassign it.
+var invokeBundleElevation = elevate.Invoke
+
 // elevateRun adapts elevate.Invoke to bubbletea's tea.Exec: tea.Exec releases
 // the terminal for the duration of Run() so sudo's own password prompt can
 // use it directly, exactly like handing the terminal to an external editor.
@@ -855,7 +1135,7 @@ func (a App) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				if result, exists := a.scanResults[cleaner.Category(id)]; exists {
 					a.scanningScr.UpdateScanResult(cleaner.Category(id), result, nil)
 				} else {
-					cmds = append(cmds, scanCategoryCmd(a.ctx, c))
+					cmds = append(cmds, scanCategoryCmd(a.ctx, c, 0))
 				}
 			}
 			return a, tea.Batch(cmds...)
@@ -868,9 +1148,10 @@ func (a App) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (a App) updateScanning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if a.scanningScr.AllDone() {
 		if key.Matches(msg, keys.Confirm) {
+			var cmd tea.Cmd
 			if !a.reviewBuilt {
 				results := a.scanningScr.Results()
-				a.reviewScr = screens.NewReview(results, a.executeMode, a.registry, a.isElevated)
+				a.reviewScr = a.newReviewScreen(results)
 				a.reviewScanResults = results
 				a.reviewBuilt = true
 				// A fresh review session: any breakdown captured by a
@@ -879,16 +1160,68 @@ func (a App) updateScanning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				// own doc comment for why a.reviewBreakdown otherwise
 				// accumulates across rounds within the same session.
 				a.reviewBreakdown = nil
+
+				// Smart Uninstall only: warn on the review screen itself if
+				// the target application is currently running, mirroring the
+				// CLI's warnIfTargetRunning (cmd/uninstall_output.go) -- the
+				// user should see this before confirming, not discover it
+				// only after AppUninstaller.Clean refuses to delete anything.
+				// Dispatched as a tea.Cmd (see checkTargetRunningCmd) rather
+				// than called inline here: TargetIsRunning shells out to `ps`
+				// via internal/safety and must not block the event loop.
+				if a.uninstallFlow {
+					if c, ok := a.registry.Get(cleaner.CategoryAppUninstall); ok {
+						if checker, ok := c.(targetRunningChecker); ok {
+							cmd = checkTargetRunningCmd(a.ctx, checker, a.uninstallScanGeneration)
+						}
+					}
+				}
 			}
 			a.reviewScr.SetSize(a.width, a.height)
 			a.currentScreen = screenReview
-			return a, nil
+			return a, cmd
 		}
 	}
 
 	if key.Matches(msg, keys.Back) {
+		if a.uninstallFlow {
+			// There is no dashboard in this flow (see uninstallFlow's doc
+			// comment) -- screenAppPicker is its equivalent starting point.
+			a.cancelUninstallScan()
+			a.currentScreen = screenAppPicker
+			return a, nil
+		}
 		a.currentScreen = screenDashboard
 		return a, nil
+	}
+
+	return a, nil
+}
+
+// updateAppPicker handles key presses on screenAppPicker (Smart Uninstall's
+// single-select app list, see screens.AppPickerModel). Confirming a
+// selection hands the chosen target to startUninstallScan and dispatches its
+// scan exactly as updateDashboard does for an ordinary category selection --
+// there is no cached-result reuse here (unlike updateDashboard's
+// a.scanResults check) because a fresh AppUninstaller scan is cheap and the
+// throwaway registry it targets is rebuilt from scratch every time anyway.
+func (a App) updateAppPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch {
+	case key.Matches(msg, keys.Up):
+		a.appPickerScr.ScrollUp()
+	case key.Matches(msg, keys.Down):
+		a.appPickerScr.ScrollDown()
+	case key.Matches(msg, keys.Confirm):
+		target, ok := a.appPickerScr.Selected()
+		if !ok {
+			return a, nil
+		}
+		a.startUninstallScan(target)
+		c, ok := a.registry.Get(cleaner.CategoryAppUninstall)
+		if !ok {
+			return a, nil
+		}
+		return a, tea.Batch(a.scanningScr.Spinner.Tick, scanCategoryCmd(a.uninstallScanCtx, c, a.uninstallScanGeneration))
 	}
 
 	return a, nil
@@ -1080,7 +1413,11 @@ func (a App) updateReview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// to the dashboard instead, matching the "esc: back to
 			// dashboard" hint this state's own View() already shows, so
 			// re-selecting the category actually re-scans.
-			a.currentScreen = screenDashboard
+			if a.uninstallFlow {
+				a.currentScreen = screenAppPicker
+			} else {
+				a.currentScreen = screenDashboard
+			}
 			return a, nil
 		}
 		a.currentScreen = screenScanning
@@ -1184,7 +1521,7 @@ func (a App) handleRevalidateComplete(msg revalidateCompleteMsg) (tea.Model, tea
 		// revalidated plan can never silently discard that choice.
 		authenticateSudo := a.reviewScr.AuthenticateSudo
 		delta := msg.delta
-		a.reviewScr = screens.NewReview(a.reviewScanResults, a.executeMode, a.registry, a.isElevated)
+		a.reviewScr = a.newReviewScreen(a.reviewScanResults)
 		a.reviewScr.SetSize(a.width, a.height)
 		a.reviewScr.AuthenticateSudo = authenticateSudo
 		// Kept even when nothing survived (TotalFiles == 0 below), so
@@ -1222,6 +1559,11 @@ func (a App) handleRevalidateComplete(msg revalidateCompleteMsg) (tea.Model, tea
 	a.cleaningScr.SetSize(a.width, a.height)
 	a.currentScreen = screenCleaning
 	a.cleanStartTime = time.Now()
+	a.bundleElevationErr = nil
+
+	if cmd := a.startBundleElevation(); cmd != nil {
+		return a, cmd
+	}
 
 	if a.reviewScr.ShouldWarnAboutSudo() && a.reviewScr.AuthenticateSudo {
 		return a.startElevation()
@@ -1293,6 +1635,7 @@ func (a App) updateCleaning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if key.Matches(msg, keys.Confirm) {
 			results := a.cleaningScr.Results()
 			a.summaryScr = screens.NewSummary(results, !a.executeMode, a.reviewBreakdown)
+			a.summaryScr.ExecuteHint = a.executeHint()
 			a.summaryScr.SetSize(a.width, a.height)
 			a.currentScreen = screenSummary
 			return a, nil
@@ -1312,7 +1655,30 @@ func (a App) updateSummary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
+	if key.Matches(msg, keys.SaveFixScript) {
+		if pending := a.summaryScr.PendingCommands(); len(pending) > 0 {
+			path, err := scriptgen.GenerateFix(pending)
+			a.summaryScr.SavedScriptPath = path
+			a.summaryScr.SaveScriptErr = err
+		}
+		return a, nil
+	}
+
 	if key.Matches(msg, keys.Confirm) {
+		if a.uninstallFlow {
+			// This flow's "back to the start" is screenAppPicker, not
+			// screenDashboard (see uninstallFlow's doc comment) -- rebuilt
+			// with a fresh discovery pass so an app that was just fully
+			// uninstalled no longer shows up in the list.
+			apps, _ := cleaner.DiscoverInstalledApps(a.ctx, nil, nil)
+			a.appPickerScr = screens.NewAppPicker(apps)
+			a.appPickerScr.SetSize(a.width, a.height)
+			a.registry = cleaner.NewRegistry()
+			a.scanResults = make(map[cleaner.Category]*cleaner.ScanResult)
+			a.currentScreen = screenAppPicker
+			return a, nil
+		}
+
 		// Reset and return to dashboard for re-run
 		a.scanResults = make(map[cleaner.Category]*cleaner.ScanResult)
 		a.dashboard = screens.NewDashboard()
@@ -1323,7 +1689,7 @@ func (a App) updateSummary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		cmds := []tea.Cmd{a.spinner.Tick, gatherHealthInfoCmd(a.ctx)}
 		for _, c := range a.registry.All() {
 			a.dashboard.SetCategoryScanning(string(c.Category()))
-			cmds = append(cmds, scanCategoryCmd(a.ctx, c))
+			cmds = append(cmds, scanCategoryCmd(a.ctx, c, 0))
 		}
 		a.scanning = true
 		return a, tea.Batch(cmds...)
@@ -1425,12 +1791,23 @@ func waitForCleanMsgCmd(msgCh <-chan tea.Msg) tea.Cmd {
 }
 
 func (a App) View() string {
-	// Global header with ASCII logo and tagline
-	header := styles.RenderLogo() + "\n" + styles.RenderTagLine() + "\n\n"
+	if a.currentScreen == screenAppPicker && a.appPickerScr.Height > 0 && a.appPickerScr.Height < 4 {
+		return "Enlarge terminal · q quit"
+	}
+	// A logo taller than a small terminal leaves the picker unusable. The
+	// picker retains the dry-run banner and its own title/help in this compact
+	// layout, while larger terminals keep the normal branded header.
+	header := ""
+	if a.currentScreen != screenAppPicker || !a.appPickerScr.Compact {
+		header = styles.RenderLogo() + "\n" + styles.RenderTagLine() + "\n\n"
+	}
 
 	var banner string
 	if !a.executeMode {
-		banner = styles.DryRunBanner.Render("DRY RUN MODE - No files will be deleted. Run 'tidymymac execute' to clean.") + "\n"
+		banner = styles.DryRunBanner.Render("DRY RUN MODE - No files will be deleted. "+a.executeHint()) + "\n"
+		if a.currentScreen == screenAppPicker && a.appPickerScr.Height > 0 && a.appPickerScr.Height <= 14 {
+			banner = "DRY RUN · no files will be deleted\n"
+		}
 	}
 
 	var content string
@@ -1451,6 +1828,8 @@ func (a App) View() string {
 		content = a.cleaningScr.View()
 	case screenSummary:
 		content = a.summaryScr.View()
+	case screenAppPicker:
+		content = a.appPickerScr.View()
 	}
 
 	return header + banner + content
@@ -1532,4 +1911,25 @@ func buildTUIRunRecord(results []*cleaner.CleanResult, ranAt time.Time, duration
 		})
 	}
 	return history.NewRunRecord(ranAt, durationMs, categories)
+}
+
+// newReviewScreen builds the review screen for results. In the Smart
+// Uninstall flow the default selection follows --min-confidence instead of
+// the Safe-only default every other caller gets.
+func (a App) newReviewScreen(results map[cleaner.Category]*cleaner.ScanResult) screens.ReviewModel {
+	review := screens.NewReview(results, a.executeMode, a.registry, a.isElevated)
+	if a.uninstallFlow {
+		review = review.ApplyMinConfidence(a.uninstallMinConfidence)
+	}
+	return review
+}
+
+// executeHint tells a dry-run user how to get the real deletion from the
+// command they actually ran: `tidymymac execute` opens the cleanup dashboard,
+// which is not where a Smart Uninstall lives.
+func (a App) executeHint() string {
+	if a.uninstallFlow {
+		return "Re-run 'tidymymac uninstall' with --execute to remove it."
+	}
+	return "Run 'tidymymac execute' to clean."
 }

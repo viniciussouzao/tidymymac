@@ -18,6 +18,7 @@ type keyMap struct {
 	ShowErrors        key.Binding
 	Filter            key.Binding
 	ToggleAllSelected key.Binding
+	SaveFixScript     key.Binding
 }
 
 var keys = keyMap{
@@ -40,4 +41,7 @@ var keys = keyMap{
 	// that flips between fully selected and fully deselected, rather than
 	// two separate bindings to remember.
 	ToggleAllSelected: key.NewBinding(key.WithKeys("A"), key.WithHelp("A", "select/deselect all")),
+	// Summary screen only, and only shown when SummaryModel.PendingCommands()
+	// is non-empty -- see App.updateSummary.
+	SaveFixScript: key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "save fix script")),
 }

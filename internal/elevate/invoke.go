@@ -303,6 +303,9 @@ func writePlanFile(plan Plan) (dir string, planPath string, err error) {
 }
 
 func planHasWork(plan Plan) bool {
+	if plan.AppBundle != nil {
+		return plan.AppBundle.BundlePath != ""
+	}
 	for _, c := range plan.Categories {
 		if len(c.Entries) > 0 {
 			return true

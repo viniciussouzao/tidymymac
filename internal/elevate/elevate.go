@@ -52,7 +52,8 @@ import (
 // the same binary, so a mismatch means something unexpected is on the other
 // end of the pipe, which is exactly when a security boundary should stop.
 const (
-	PlanSchemaVersion = 1
+	// 2: Plan gained AppBundle (the Smart Uninstall app-bundle job).
+	PlanSchemaVersion = 2
 	// 2: CleanCategoryResult gained partial_errors / partial_error_details /
 	// partial_errors_truncated, and a partial failure now sets HasErrors.
 	ResultSchemaVersion = 2
@@ -77,6 +78,12 @@ type Plan struct {
 	DryRun bool `json:"dry_run"`
 
 	Categories []PlanCategory `json:"categories"`
+
+	// AppBundle, when set, makes this an app-bundle job instead: remove one
+	// root-owned application bundle approved in the Smart Uninstall flow, and
+	// nothing else. A plan carries either Categories or AppBundle, never both.
+	// See app_bundle.go.
+	AppBundle *AppBundleRemoval `json:"app_bundle,omitempty"`
 }
 
 // PlanCategory is the set of approved entries for one category. Only cleaners

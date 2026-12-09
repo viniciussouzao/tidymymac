@@ -11,6 +11,7 @@ import (
 	"github.com/viniciussouzao/tidymymac/internal/cleaner"
 	"github.com/viniciussouzao/tidymymac/internal/commands"
 	"github.com/viniciussouzao/tidymymac/internal/config"
+	"github.com/viniciussouzao/tidymymac/internal/safety"
 )
 
 // helperEnv holds the few pieces of ambient state RunHelper depends on, so the
@@ -27,6 +28,11 @@ type helperEnv struct {
 	getenv      func(string) string
 	loadConfig  func() (*config.Config, error)
 	newRegistry func() *cleaner.Registry
+	// appBundleRoot and appRunning serve the app-bundle job: the directory a
+	// root-owned bundle may live under ("" means /Applications) and the
+	// running-application check.
+	appBundleRoot string
+	appRunning    func(context.Context, safety.ProcessTarget) (bool, error)
 
 	// progress receives human-readable progress lines. It must never be
 	// os.Stdout: stdout carries the Result JSON and nothing else.
@@ -42,6 +48,7 @@ func defaultHelperEnv() helperEnv {
 		// user's home through internal/homedir, which honors SUDO_USER rather
 		// than returning /var/root.
 		newRegistry: cleaner.DefaultRegistry,
+		appRunning:  safety.NewProcessChecker().IsRunning,
 		progress:    os.Stderr,
 	}
 }
@@ -100,6 +107,10 @@ func runHelper(ctx context.Context, planPath string, env helperEnv) (Result, err
 	registry := env.newRegistry()
 	if err := validatePlan(plan, registry); err != nil {
 		return Result{}, err
+	}
+
+	if plan.AppBundle != nil {
+		return runAppBundleJob(ctx, plan, cfg, env)
 	}
 
 	// --- Fence 2: a fresh scan per category, intersected with the plan. ---
@@ -245,6 +256,17 @@ func runHelper(ctx context.Context, planPath string, env helperEnv) (Result, err
 func validatePlan(plan Plan, registry *cleaner.Registry) error {
 	if plan.Version != PlanSchemaVersion {
 		return fmt.Errorf("plan schema version %d is not supported (this build speaks version %d)", plan.Version, PlanSchemaVersion)
+	}
+	if plan.AppBundle != nil {
+		// The app-bundle job stands alone: one bundle, and no category work
+		// riding along on the same password.
+		if len(plan.Categories) > 0 {
+			return fmt.Errorf("plan combines an app bundle with categories; refusing the whole plan")
+		}
+		if plan.AppBundle.BundlePath == "" || plan.AppBundle.BundleID == "" {
+			return fmt.Errorf("plan's app bundle is missing its path or bundle identifier; refusing the whole plan")
+		}
+		return nil
 	}
 	if len(plan.Categories) == 0 {
 		return fmt.Errorf("plan contains no categories; nothing to elevate for")

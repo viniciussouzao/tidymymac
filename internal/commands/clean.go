@@ -44,6 +44,16 @@ type CleanCategoryResult struct {
 	// PartialErrorsTruncated says when the bound was hit.
 	PartialErrorDetails    []ItemError `json:"partial_error_details,omitempty"`
 	PartialErrorsTruncated bool        `json:"partial_errors_truncated,omitempty"`
+	// Skipped reports that the cleaner deliberately refused the whole batch
+	// and touched nothing (cleaner.CleanResult.Skipped) -- e.g. the app
+	// uninstaller declining to delete the files of a running application.
+	// Without it the outcome is indistinguishable from success: zero deleted
+	// files, no error. It is NOT an error by itself; how a caller renders it
+	// or turns it into an exit status is the caller's decision.
+	Skipped bool `json:"skipped,omitempty"`
+	// SkipReason is the cleaner's user-facing explanation for Skipped, carried
+	// verbatim from cleaner.CleanResult.SkipReason.
+	SkipReason string `json:"skip_reason,omitempty"`
 }
 
 // ItemError is one non-fatal per-item failure inside a category. Path is
@@ -51,14 +61,32 @@ type CleanCategoryResult struct {
 type ItemError struct {
 	Path   string `json:"path,omitempty"`
 	Reason string `json:"reason"`
+	// Command is the shell command a human (or a saved script) can run to
+	// finish the job, set only when the error carries one -- see
+	// cleaner.PermissionFixError.
+	Command string `json:"command,omitempty"`
+	// Kept marks an item the cleaner deliberately left in place rather than
+	// failed to remove (cleaner.PreservedError). Its Command, when set, only
+	// finishes the job after the category's bundle command has succeeded.
+	Kept bool `json:"kept,omitempty"`
 }
 
 // MaxPartialErrorDetails bounds CleanCategoryResult.PartialErrorDetails.
 const MaxPartialErrorDetails = 50
 
 // itemErrors converts a cleaner's collected errors into bounded, structured
-// ItemError values. *fs.PathError (what os.Remove & co. return) is split into
-// path and reason; anything else is carried as its message.
+// ItemError values.
+//
+// cleaner.PermissionFixError is checked first so its actionable Command
+// survives into the output; falling through to the generic *fs.PathError
+// case below would find the same underlying error via errors.As (it wraps
+// one) but keep only the bare "permission denied" and drop the command.
+//
+// *fs.PathError (what os.Remove & co. return) is split into path and
+// reason, but only via a direct type assertion, not errors.As: unwrapping
+// through an enriching wrapper here would throw away that wrapper's message
+// the same way the PermissionFixError case would if it were checked second.
+// Anything else is carried as its message.
 func itemErrors(errs []error) (details []ItemError, truncated bool) {
 	for _, err := range errs {
 		if err == nil {
@@ -67,8 +95,17 @@ func itemErrors(errs []error) (details []ItemError, truncated bool) {
 		if len(details) == MaxPartialErrorDetails {
 			return details, true
 		}
-		var pathErr *fs.PathError
-		if errors.As(err, &pathErr) {
+		var fixErr *cleaner.PermissionFixError
+		if errors.As(err, &fixErr) {
+			details = append(details, ItemError{Path: fixErr.Path, Reason: err.Error(), Command: fixErr.Command})
+			continue
+		}
+		var kept *cleaner.PreservedError
+		if errors.As(err, &kept) {
+			details = append(details, ItemError{Path: kept.Path, Reason: err.Error(), Command: kept.Command, Kept: true})
+			continue
+		}
+		if pathErr, ok := err.(*fs.PathError); ok {
 			details = append(details, ItemError{Path: pathErr.Path, Reason: pathErr.Err.Error()})
 			continue
 		}
@@ -97,6 +134,7 @@ type RevalidationSummary struct {
 
 // CleanOutput represents the output of the cleaning process, including results and optional revalidation summary.
 type CleanOutput struct {
+	ScanWarnings []string             `json:"scan_warnings,omitempty"`
 	Result       CleanResult          `json:"result"`
 	Revalidation *RevalidationSummary `json:"revalidation,omitempty"`
 }
@@ -220,6 +258,11 @@ func runClean(ctx context.Context, registry *cleaner.Registry, selected []string
 				item.DeletedSize = cleanRunResult.BytesFreed
 				item.PartialErrors = len(cleanRunResult.Errors)
 				item.PartialErrorDetails, item.PartialErrorsTruncated = itemErrors(cleanRunResult.Errors)
+				// A cleaner that refused the batch outright must not read as a
+				// successful no-op downstream; carry its reason through to the
+				// output verbatim.
+				item.Skipped = cleanRunResult.Skipped
+				item.SkipReason = cleanRunResult.SkipReason
 			}
 
 			if scanErr != nil {

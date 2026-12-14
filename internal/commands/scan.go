@@ -140,9 +140,11 @@ func RunScan(ctx context.Context, registry *cleaner.Registry, selected []string,
 			defer mu.Unlock()
 
 			result.Categories = append(result.Categories, item)
-			if len(item.Warnings) > 0 {
-				result.HasErrors = true
-			}
+			// Warnings (an unreadable file, a folder macOS privacy protection
+			// hides) do not fail the scan: the category still produced a
+			// result, and on macOS some of them appear on every machine. They
+			// stay visible in item.Warnings; HasErrors is reserved for a
+			// category that failed outright.
 			if scanErr != nil {
 				result.HasErrors = true
 			} else {

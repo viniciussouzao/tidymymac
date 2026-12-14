@@ -123,14 +123,10 @@ func runScanNonInteractive(ctx context.Context, registry *cleaner.Registry, cate
 			fmt.Println(styles.Help.Render("  cleanup script generated: " + filepath.Base(scriptPath)))
 		}
 
-		if finalModel.result != nil && finalModel.result.HasErrors {
-			var failed []string
-			for _, cat := range finalModel.result.Categories {
-				if cat.Err != nil {
-					failed = append(failed, cat.Name)
-				}
+		if finalModel.result != nil {
+			if err := scanFailure(*finalModel.result); err != nil {
+				return err
 			}
-			return fmt.Errorf("scan completed with errors in: %s", strings.Join(failed, ", "))
 		}
 
 		return nil
@@ -190,14 +186,8 @@ func runScanNonInteractive(ctx context.Context, registry *cleaner.Registry, cate
 		stderr("\n  cleanup script generated: %s\n", scriptPath)
 	}
 
-	if result.HasErrors {
-		var failed []string
-		for _, cat := range result.Categories {
-			if cat.Err != nil {
-				failed = append(failed, cat.Name)
-			}
-		}
-		return fmt.Errorf("scan completed with errors in: %s", strings.Join(failed, ", "))
+	if err := scanFailure(result); err != nil {
+		return err
 	}
 
 	return nil
@@ -237,6 +227,22 @@ func scanResultToCleanerResults(result commands.ScanResult) map[cleaner.Category
 	return converted
 }
 
+// scanFailure returns the exit-status error for a scan, naming every category
+// that failed outright, or nil when none did. Per-category warnings are not
+// failures (see commands.RunScan), so a scan with only warnings exits 0.
+func scanFailure(result commands.ScanResult) error {
+	var failed []string
+	for _, cat := range result.Categories {
+		if cat.Err != nil {
+			failed = append(failed, cat.Name)
+		}
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	return fmt.Errorf("scan completed with errors in: %s", strings.Join(failed, ", "))
+}
+
 // runScanInteractive runs the scan using the BubbleTea model (default mode).
 func runScanInteractive(cmd *cobra.Command, registry *cleaner.Registry, categories []string) error {
 	generateScript, _ := cmd.Flags().GetBool("generate-script")
@@ -254,14 +260,10 @@ func runScanInteractive(cmd *cobra.Command, registry *cleaner.Registry, categori
 		return nil
 	}
 
-	if finalModel.result != nil && finalModel.result.HasErrors {
-		var failed []string
-		for _, cat := range finalModel.result.Categories {
-			if cat.Err != nil {
-				failed = append(failed, cat.Name)
-			}
+	if finalModel.result != nil {
+		if err := scanFailure(*finalModel.result); err != nil {
+			return err
 		}
-		return fmt.Errorf("scan completed with errors in: %s", strings.Join(failed, ", "))
 	}
 
 	if finalModel.err == nil && finalModel.result != nil {

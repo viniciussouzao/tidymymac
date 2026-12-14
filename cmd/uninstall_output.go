@@ -150,6 +150,13 @@ func uninstallScanAndFilter(ctx context.Context, registry *cleaner.Registry, exp
 			continue
 		}
 
+		// Unlike a plain scan, an uninstall warning (leftovers excluded
+		// because another installation remains, an unreadable sandbox) means
+		// the uninstall may be incomplete, so it keeps failing the run.
+		if len(item.Warnings) > 0 {
+			filtered.HasErrors = true
+		}
+
 		item.Files = filterEntriesByConfidence(explainer, cat.Files, minConfidence)
 		item.TotalFiles = len(item.Files)
 		item.TotalSize = 0

@@ -37,6 +37,11 @@ type CleanCategoryResult struct {
 	// still folded into the totals, but HasErrors is set on the overall
 	// result so a partial failure never renders as a clean success.
 	PartialErrors int `json:"partial_errors,omitempty"`
+	// HeldForReview counts entries a non-interactive clean kept because their
+	// cleaner rated them below Safe (see cleaner.CandidateExplainer): they
+	// need a human to look at them in the interactive review first. They are
+	// not errors.
+	HeldForReview int `json:"held_for_review,omitempty"`
 	// PartialErrorDetails carries the first MaxPartialErrorDetails of those
 	// errors, so the user can be told which path failed and why. It is
 	// bounded to keep the JSON output (and the elevated helper's stdout
@@ -229,6 +234,15 @@ func runClean(ctx context.Context, registry *cleaner.Registry, selected []string
 			// plan/scan intersection.
 			skipEmptyWholeDomain := !opts.DryRun && c.DeletesWholeDomain() && scanResult != nil && len(scanResult.Entries) == 0
 
+			heldForReview := 0
+			if scanErr == nil && scanResult != nil {
+				// Smart Uninstall is excluded: its caller has already narrowed
+				// the entries to the user's own --min-confidence.
+				if explainer, ok := c.(cleaner.CandidateExplainer); ok && c.Category() != cleaner.CategoryAppUninstall {
+					scanResult, heldForReview = keepSafeEntries(ctx, c, explainer, scanResult, usePreparedScan)
+				}
+			}
+
 			var cleanRunResult *cleaner.CleanResult
 			var cleanErr error
 			if scanErr == nil && !skipEmptyWholeDomain {
@@ -245,8 +259,9 @@ func runClean(ctx context.Context, registry *cleaner.Registry, selected []string
 			}
 
 			item := CleanCategoryResult{
-				Category: c.Category(),
-				Name:     name,
+				Category:      c.Category(),
+				Name:          name,
+				HeldForReview: heldForReview,
 			}
 
 			if scanResult != nil && opts.Detailed {
@@ -319,6 +334,41 @@ func runClean(ctx context.Context, registry *cleaner.Registry, selected []string
 	result.TotalSizeHuman = utils.FormatBytes(result.TotalSize)
 
 	return result, nil
+}
+
+// keepSafeEntries narrows a scan to the entries its cleaner rates Safe. A
+// non-interactive clean has nobody to review the rest, so they are kept and
+// counted. An entry the cleaner has no verdict for is kept too: no evidence is
+// not a reason to delete.
+//
+// Verdicts come from the cleaner's own last Scan. When the entries came from
+// a scan file instead, the cleaner is scanned again first so it has them; if
+// that fails, every entry is kept.
+func keepSafeEntries(ctx context.Context, c cleaner.Cleaner, explainer cleaner.CandidateExplainer, scan *cleaner.ScanResult, rescan bool) (*cleaner.ScanResult, int) {
+	if rescan {
+		if _, err := c.Scan(ctx, nil); err != nil {
+			narrowed := *scan
+			narrowed.Entries = nil
+			narrowed.TotalFiles = 0
+			narrowed.TotalSize = 0
+			return &narrowed, len(scan.Entries)
+		}
+	}
+
+	narrowed := *scan
+	narrowed.Entries = make([]cleaner.FileEntry, 0, len(scan.Entries))
+	narrowed.TotalSize = 0
+	held := 0
+	for _, entry := range scan.Entries {
+		if conf, ok := explainer.ExplainCandidate(entry); ok && conf.IsSafe() {
+			narrowed.Entries = append(narrowed.Entries, entry)
+			narrowed.TotalSize += entry.Size
+			continue
+		}
+		held++
+	}
+	narrowed.TotalFiles = len(narrowed.Entries)
+	return &narrowed, held
 }
 
 // ApprovedCategory is one category's approved-for-deletion entries: freshly

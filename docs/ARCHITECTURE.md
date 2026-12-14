@@ -14,6 +14,7 @@ This document describes the internal architecture of TidyMyMac: how the packages
   - [The Cleaner Interface](#the-cleaner-interface)
   - [Optional Interfaces](#optional-interfaces)
   - [The Registry](#the-registry)
+  - [App Orphans: knowing what is still installed](#app-orphans-knowing-what-is-still-installed)
   - [Results and Progress Types](#results-and-progress-types)
 - [Package Breakdown](#package-breakdown)
   - [cmd/](#cmd)
@@ -91,6 +92,8 @@ tidymymac/
 │   │   ├── category.go           # Category type and display names
 │   │   ├── results.go            # FileEntry, ScanResult, CleanResult, progress types
 │   │   ├── app_orphans.go        # Leftovers from uninstalled apps cleaner
+│   │   ├── app_orphans_inventory.go # Installed apps and their embedded bundles, for App Orphans
+│   │   ├── app_orphans_confidence.go # Per-item confidence verdicts for App Orphans
 │   │   ├── caches.go             # Application Caches cleaner
 │   │   ├── development_artifacts.go # Go build/mod cache cleaner
 │   │   ├── docker.go             # Docker artifacts cleaner
@@ -223,7 +226,7 @@ type ItemSelectable interface {
 }
 ```
 
-It opts a category into the TUI review screen's per-item selection (see [Review Screen: Per-Item Selection](#review-screen-per-item-selection)) — checkboxes, a `/` filter, and select/deselect-all, scoped to that one category. Today `DownloadsCleaner`, `DockerCleaner`, `IOSBackupsCleaner`, and `TimeMachineCleaner` implement it; every other category keeps the aggregate, category-level review. It is deliberately for categories whose entries are individually meaningful and few — a Caches or Temp category with thousands of files would turn per-item review into noise without adding safety, and `NewReview` additionally refuses the flag outright for any cleaner that also reports `DeletesWholeDomain()`, since such a cleaner ignores whatever entry list it's given and clears its entire domain regardless — per-item selection on one would be a lie.
+It opts a category into the TUI review screen's per-item selection (see [Review Screen: Per-Item Selection](#review-screen-per-item-selection)) — checkboxes, a `/` filter, and select/deselect-all, scoped to that one category. Today `DownloadsCleaner`, `DockerCleaner`, `IOSBackupsCleaner`, `TimeMachineCleaner` and `AppOrphansCleaner` implement it; every other category keeps the aggregate, category-level review. It is deliberately for categories whose entries are individually meaningful and few — a Caches or Temp category with thousands of files would turn per-item review into noise without adding safety, and `NewReview` additionally refuses the flag outright for any cleaner that also reports `DeletesWholeDomain()`, since such a cleaner ignores whatever entry list it's given and clears its entire domain regardless — per-item selection on one would be a lie.
 
 ### The Registry
 
@@ -372,6 +375,18 @@ Both extraction points go out of their way *not* to unwrap through `PermissionFi
 **Elevated removal of a root-owned bundle.** An App Store app in `/Applications` belongs to root. The interactive surfaces remove *only that bundle* with the user's administrator password, through the elevated helper's **app-bundle job** (`internal/elevate/app_bundle.go`), right before the ordinary unprivileged clean runs: `AppUninstaller.BundleRemovalNeedsElevation` spots the case (the read-only preflight fails with `EACCES`; an `EPERM` from an immutable flag binds root too and is not offered), the TUI's `startBundleElevation` hands the terminal to `sudo` via `tea.Exec` with a line explaining why, and `uninstall --execute --output json --prompt-sudo` does the same from the CLI (`elevateUninstallBundle`; without `--prompt-sudo`, or without a terminal, it never prompts and adds a `scan_warnings` hint instead). The clean that follows finds the bundle gone -- which counts as removed -- and deletes the leftovers as the user; if the password was declined or the helper failed, it finds the bundle still there and keeps the leftovers as above, with the elevation failure reported first. `SetBundleElevation(true)` makes the dry-run preview show such a bundle as removable, and is only set by a caller that will really prompt. If neither path is available, the `PermissionFixError` command and the saved script remain the fallback.
 
 A dry run never consults the checker: it removes nothing by definition. To warn the user *before* the confirmation screen, the CLI and the TUI call the side-channel `(*AppUninstaller).TargetIsRunning(ctx) (bool, error)` — deliberately outside the `Cleaner` interface, in the same spirit as the sudo warning in the review screen.
+
+### App Orphans: knowing what is still installed
+
+`AppOrphansCleaner` offers the `~/Library` data of applications that are no longer installed, so a false positive deletes the settings or sandbox of an app that is. Everything hinges on the inventory of installed applications (`buildAppInventory`, `app_orphans_inventory.go`):
+
+- **Where it looks.** `/Applications` and `~/Applications` are walked, and Spotlight (`mdfind kMDItemContentType == 'com.apple.application-bundle'`) adds apps installed anywhere else — a game in Steam's library, an app built into Xcode's DerivedData. An app sitting in a Trash does not count. If Spotlight fails or part of a folder cannot be read, the inventory is marked **incomplete** and nothing is rated Safe.
+- **What counts as installed.** Not only each `.app`, but every bundle embedded in one: `.appex` (widgets, share and Finder Sync extensions), `.xpc` services, `.systemextension` (network and VPN extensions) and nested helper apps. Each has its own bundle identifier, and therefore its own container or preferences domain.
+- **Ownership.** An item is owned, and never offered, when its identifier is an installed one or extends one (`com.microsoft.VSCode.ShipIt` belongs to `com.microsoft.VSCode`), compared case-insensitively. Before comparing, the decorations each folder adds are removed (`.plist`, `.savedState`, `.binarycookies`, a `group.` prefix, a Team ID prefix in `Containers`), and macOS's own domains are skipped outright: any identifier with an `apple` component (`systemgroup.com.apple.*`) and `org.cups.*`.
+
+Whatever is left gets a verdict through `CandidateExplainer` (`classifyOrphan`, `app_orphans_confidence.go`); the weakest piece of evidence decides. Safe (95) means no installed app owns it. It drops to **Review** when an installed app shares its vendor (`com.raycast.shared` next to `com.raycast.macos`), when it is a library's data rather than an app's (Firebase, Crashlytics, Sparkle, SwiftPM), when it was modified in the last 30 days, or when it is a sandbox container (it may hold user documents). It drops to **Caution** when a component of its identifier is an installed app's name (CopyQ is installed as `io.github.hluk.CopyQ` but keeps its settings in `com.copyq.copyq`) or the inventory is incomplete. The cleaner is `ItemSelectable`, so the review screen pre-selects only Safe items; a non-interactive `clean` deletes only Safe items and reports the rest as `held_for_review` (`keepSafeEntries` in `internal/commands/clean.go`, which also rescans first when the entries came from `--from-file`; Smart Uninstall is exempt because its caller already applied `--min-confidence`).
+
+`Clean` does not trust its input. It builds a fresh inventory and refuses any entry that is not a direct child of one of the scanned `~/Library` folders, whose name is not an application identifier, or that an installed app now owns (installed since the scan). A folder goes through the same read-only removability preflight as an app bundle (`checkBundleRemovable`), so a sandbox container macOS protects is refused before the first unlink instead of being left half-deleted. A folder `du` can only partly read is kept with its lower-bound size and a warning. `scan --output table --detailed` lists the candidates one application at a time.
 
 ### Results and Progress Types
 

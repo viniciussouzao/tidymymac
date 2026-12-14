@@ -56,7 +56,7 @@ TidyMyMac was built to make cleanup transparent and safe:
 | iOS Backups | iPhone/iPad backups in `~/Library/Application Support/MobileSync/Backup` |
 | macOS Updates | Old macOS update residues and installers |
 | Downloads | Installer files (`.dmg`, `.pkg`) and large items in `~/Downloads` |
-| App Orphans | High-confidence leftovers from apps no longer installed |
+| App Orphans | Leftovers from apps no longer installed (extensions and helpers of installed apps count as installed; only items no installed app can own are pre-selected) |
 | Xcode | DerivedData, archives, simulators |
 | Development Artifacts | Go build cache and downloaded module cache |
 | Project Artifacts | `node_modules`, `dist`, `target`, `.venv` … and files over 500MB, in the project paths a [profile](docs/CONFIGURATION.md#profiles--named-cleanup-bundles) points at |

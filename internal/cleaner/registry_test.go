@@ -179,6 +179,7 @@ func TestPrivilegeSplittersAreSudoAndNotWholeDomain(t *testing.T) {
 // a filtered entry list, so it must never also claim per-item selection.
 func TestItemSelectableCleaners(t *testing.T) {
 	want := map[Category]bool{
+		CategoryAppOrphans:           true,
 		CategoryDownloads:            true,
 		CategoryDocker:               true,
 		CategoryIOSBackups:           true,

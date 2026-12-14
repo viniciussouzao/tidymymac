@@ -229,6 +229,9 @@ func runCleanNonInteractive(ctx context.Context, registry *cleaner.Registry, cat
 		}
 
 		fmt.Fprintf(&b, "- %s: %s, %d files %s\n", category.Name, actionSize(category.DeletedSize), category.DeletedFiles, actionVerb)
+		if category.HeldForReview > 0 {
+			fmt.Fprintf(&b, "  %d item(s) need review and were kept; select them in the interactive review (run tidymymac without arguments)\n", category.HeldForReview)
+		}
 		writePartialErrors(&b, category, "  ")
 		if detailed {
 			for _, file := range category.Files {

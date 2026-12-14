@@ -635,3 +635,81 @@ func TestRunClean_UnskippedCategoryOmitsSkipFields(t *testing.T) {
 		t.Errorf("JSON mentions a skip for a normal category: %s", buf.String())
 	}
 }
+
+// explainingCleanRunner is a mockCleanRunner whose entries carry per-item
+// verdicts, like App Orphans.
+type explainingCleanRunner struct {
+	mockCleanRunner
+	verdicts map[string]cleaner.Confidence
+	scans    int
+}
+
+func (m *explainingCleanRunner) Scan(ctx context.Context, progress func(cleaner.ScanProgress)) (*cleaner.ScanResult, error) {
+	m.scans++
+	return m.mockCleanRunner.Scan(ctx, progress)
+}
+
+func (m *explainingCleanRunner) ExplainCandidate(entry cleaner.FileEntry) (cleaner.Confidence, bool) {
+	conf, ok := m.verdicts[entry.Path]
+	return conf, ok
+}
+
+// TestRunClean_KeepsEntriesThatNeedReview: a non-interactive clean has
+// nobody to review an entry rated below Safe, so only Safe entries reach
+// Clean; the rest are counted as held, not treated as errors.
+func TestRunClean_KeepsEntriesThatNeedReview(t *testing.T) {
+	m := &explainingCleanRunner{
+		mockCleanRunner: mockCleanRunner{
+			category: "cat_a",
+			entries: []cleaner.FileEntry{
+				{Path: "/tmp/safe", Size: 10},
+				{Path: "/tmp/review", Size: 20},
+				{Path: "/tmp/unexplained", Size: 30},
+			},
+		},
+		verdicts: map[string]cleaner.Confidence{
+			"/tmp/safe":   {Band: cleaner.ConfidenceSafe},
+			"/tmp/review": {Band: cleaner.ConfidenceReview},
+		},
+	}
+	r := cleaner.NewRegistry()
+	r.Register(m)
+
+	result, err := RunClean(t.Context(), r, nil, CleanerOptions{DryRun: true}, nil)
+	if err != nil {
+		t.Fatalf("RunClean() error: %v", err)
+	}
+	if len(m.cleanedEntries) != 1 || m.cleanedEntries[0].Path != "/tmp/safe" {
+		t.Fatalf("Clean got %+v, want only the Safe entry", m.cleanedEntries)
+	}
+	if got := result.Categories[0].HeldForReview; got != 2 {
+		t.Errorf("HeldForReview = %d, want 2", got)
+	}
+	if result.HasErrors {
+		t.Error("HasErrors = true; entries held for review are not errors")
+	}
+}
+
+// TestKeepSafeEntries_RescansForAScanFile: entries from a scan file have no
+// verdict until the cleaner scans again.
+func TestKeepSafeEntries_RescansForAScanFile(t *testing.T) {
+	m := &explainingCleanRunner{
+		mockCleanRunner: mockCleanRunner{category: "cat_a"},
+		verdicts:        map[string]cleaner.Confidence{"/tmp/safe": {Band: cleaner.ConfidenceSafe}},
+	}
+	scan := &cleaner.ScanResult{Entries: []cleaner.FileEntry{{Path: "/tmp/safe", Size: 5}, {Path: "/tmp/gone", Size: 7}}}
+
+	narrowed, held := keepSafeEntries(t.Context(), m, m, scan, true)
+	if m.scans != 1 {
+		t.Errorf("scans = %d, want 1", m.scans)
+	}
+	if held != 1 || len(narrowed.Entries) != 1 || narrowed.TotalSize != 5 || narrowed.TotalFiles != 1 {
+		t.Errorf("narrowed = %+v, held = %d", narrowed, held)
+	}
+
+	m.scanErr = errors.New("boom")
+	narrowed, held = keepSafeEntries(t.Context(), m, m, scan, true)
+	if held != 2 || len(narrowed.Entries) != 0 {
+		t.Errorf("after a failed rescan: narrowed = %+v, held = %d; want everything kept", narrowed, held)
+	}
+}

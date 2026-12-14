@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -306,9 +307,12 @@ func writeTable(w io.Writer, result ScanResult, printAll bool) error {
 		}
 
 		var err error
-		if cat.Category == cleaner.CategoryDocker {
+		switch cat.Category {
+		case cleaner.CategoryDocker:
 			err = writeDockerGroups(w, cat.Files, printAll)
-		} else {
+		case cleaner.CategoryAppOrphans:
+			err = writeOrphanGroups(w, cat.Files, printAll)
+		default:
 			err = writeEntryTable(w, cat.Files, printAll, "  ")
 		}
 		if err != nil {
@@ -346,6 +350,56 @@ func writeDockerGroups(w io.Writer, files []cleaner.FileEntry, printAll bool) er
 			return err
 		}
 		if err := writeEntryTable(w, entries, printAll, "    "); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeOrphanGroups renders App Orphans one application at a time: every
+// leftover filed under the same bundle identifier, largest application first.
+// When printAll is false, at most maxTableEntries applications are shown.
+func writeOrphanGroups(w io.Writer, files []cleaner.FileEntry, printAll bool) error {
+	type group struct {
+		id      string
+		entries []cleaner.FileEntry
+		size    int64
+	}
+	index := map[string]*group{}
+	var groups []*group
+	for _, f := range files {
+		id := cleaner.OrphanBundleID(f.Path)
+		if id == "" {
+			id = "other"
+		}
+		key := strings.ToLower(id)
+		g, ok := index[key]
+		if !ok {
+			g = &group{id: id}
+			index[key] = g
+			groups = append(groups, g)
+		}
+		g.entries = append(g.entries, f)
+		g.size += f.Size
+	}
+	sort.SliceStable(groups, func(i, j int) bool { return groups[i].size > groups[j].size })
+
+	shown := groups
+	omitted := 0
+	if !printAll && len(groups) > maxTableEntries {
+		shown = groups[:maxTableEntries]
+		omitted = len(groups) - maxTableEntries
+	}
+	for _, g := range shown {
+		if _, err := fmt.Fprintf(w, "  -- %s (%d, %s) --\n", utils.SanitizeForTerminal(g.id), len(g.entries), utils.FormatBytes(g.size)); err != nil {
+			return err
+		}
+		if err := writeEntryTable(w, g.entries, true, "    "); err != nil {
+			return err
+		}
+	}
+	if omitted > 0 {
+		if _, err := fmt.Fprintf(w, "  ... %d more applications omitted, use --print-all to list all\n", omitted); err != nil {
 			return err
 		}
 	}

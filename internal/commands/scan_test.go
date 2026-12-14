@@ -821,3 +821,30 @@ func TestRunScan_FailedCategorySetsHasErrors(t *testing.T) {
 		t.Error("HasErrors = false, want true for a failed category")
 	}
 }
+
+func TestWriteTable_GroupsAppOrphansByApp(t *testing.T) {
+	result := ScanResult{
+		TotalFiles: 3,
+		Categories: []ScanCategoryResult{{
+			Category:   cleaner.CategoryAppOrphans,
+			Name:       "App Orphans",
+			TotalFiles: 3,
+			TotalSize:  1100,
+			Files: []cleaner.FileEntry{
+				{Path: "/Users/x/Library/Preferences/com.small.App.plist", Size: 100},
+				{Path: "/Users/x/Library/Caches/com.big.App", Size: 600},
+				{Path: "/Users/x/Library/Preferences/com.big.App.plist", Size: 400},
+			},
+		}},
+	}
+	var buf bytes.Buffer
+	if err := WriteOutput(&buf, result, "table", true, false); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	big := strings.Index(out, "-- com.big.App (2, ")
+	small := strings.Index(out, "-- com.small.App (1, ")
+	if big < 0 || small < 0 || big > small {
+		t.Fatalf("want com.big.App grouped and listed before com.small.App:\n%s", out)
+	}
+}

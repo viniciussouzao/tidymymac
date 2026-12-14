@@ -20,6 +20,8 @@ type mockCleaner struct {
 	name     string
 	entries  []cleaner.FileEntry
 	err      error
+	// warnings are returned as the scan result's non-fatal Errors.
+	warnings []error
 
 	// cleanedEntries records whatever was actually passed to Clean, so tests
 	// can assert on what reached deletion (e.g. that protected entries never do).
@@ -45,6 +47,7 @@ func (m *mockCleaner) Scan(_ context.Context, _ func(cleaner.ScanProgress)) (*cl
 		Entries:    m.entries,
 		TotalSize:  total,
 		TotalFiles: len(m.entries),
+		Errors:     m.warnings,
 	}, nil
 }
 
@@ -774,5 +777,47 @@ func TestResolveCleanersDedupesRepeatedCategories(t *testing.T) {
 		cleaners[1].Category() != cleaner.CategoryDownloads {
 		t.Fatalf("order = %q, %q; want first-seen order preserved",
 			cleaners[0].Category(), cleaners[1].Category())
+	}
+}
+
+// TestRunScan_WarningsDoNotFailTheScan: an unreadable file or a folder macOS
+// privacy protection hides is a warning, not a failed category. It must stay
+// visible on the category without setting HasErrors, or every scan on a real
+// Mac exits non-zero with no failed category to name.
+func TestRunScan_WarningsDoNotFailTheScan(t *testing.T) {
+	r := newMockRegistry(&mockCleaner{
+		category: "cat_a",
+		name:     "Cat A",
+		entries:  []cleaner.FileEntry{{Path: "/tmp/a", Size: 10}},
+		warnings: []error{errors.New("open /Users/x/Library/Caches/CloudKit: operation not permitted")},
+	})
+
+	result, err := RunScan(t.Context(), r, nil, ScanOptions{}, nil)
+	if err != nil {
+		t.Fatalf("RunScan() error: %v", err)
+	}
+	if result.HasErrors {
+		t.Error("HasErrors = true, want false: warnings alone are not a failure")
+	}
+	if len(result.Categories) != 1 || len(result.Categories[0].Warnings) != 1 {
+		t.Fatalf("warnings lost: %+v", result.Categories)
+	}
+	if result.TotalSize != 10 {
+		t.Errorf("TotalSize = %d, want 10: a category with warnings still counts", result.TotalSize)
+	}
+}
+
+func TestRunScan_FailedCategorySetsHasErrors(t *testing.T) {
+	r := newMockRegistry(
+		&mockCleaner{category: "cat_a", name: "Cat A", warnings: []error{errors.New("minor")}},
+		&mockCleaner{category: "cat_b", name: "Cat B", err: errors.New("boom")},
+	)
+
+	result, err := RunScan(t.Context(), r, nil, ScanOptions{}, nil)
+	if err != nil {
+		t.Fatalf("RunScan() error: %v", err)
+	}
+	if !result.HasErrors {
+		t.Error("HasErrors = false, want true for a failed category")
 	}
 }

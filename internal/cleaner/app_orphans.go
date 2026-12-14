@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -241,7 +242,7 @@ func (c *AppOrphansCleaner) scanLibraryRoot(ctx context.Context, root string, in
 		if isDir {
 			size, err = c.pathSizeFetcher(ctx, path)
 			if err != nil {
-				result.Errors = append(result.Errors, err)
+				result.Errors = append(result.Errors, fmt.Errorf("measuring %s: %w", path, err))
 				continue
 			}
 		}

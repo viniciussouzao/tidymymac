@@ -2,8 +2,10 @@ package cleaner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -288,4 +290,35 @@ func testInfoPlist(bundleID string) string {
 </dict>
 </plist>
 `
+}
+
+// TestAppOrphansCleanerScanSizeWarningNamesThePath: du fails with a bare
+// "exit status 1" when macOS hides part of a folder; the warning must say
+// which folder, or it tells the user nothing.
+func TestAppOrphansCleanerScanSizeWarningNamesThePath(t *testing.T) {
+	home := t.TempDir()
+	library := filepath.Join(home, "Library")
+	createDir(t, library, "Caches", "com.example.OldApp")
+
+	c := &AppOrphansCleaner{
+		homeDir:         home,
+		appSearchRoots:  []string{filepath.Join(home, "Applications")},
+		bundleIDReader:  readAppBundleID,
+		pathSizeFetcher: func(context.Context, string) (int64, error) { return 0, errors.New("exit status 1") },
+	}
+
+	result, err := c.Scan(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("Scan() error: %v", err)
+	}
+	want := filepath.Join(library, "Caches", "com.example.OldApp")
+	found := false
+	for _, e := range result.Errors {
+		if strings.Contains(e.Error(), want) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Scan() errors = %v, want one naming %s", result.Errors, want)
+	}
 }
